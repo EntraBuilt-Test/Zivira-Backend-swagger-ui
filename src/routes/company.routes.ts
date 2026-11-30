@@ -393,6 +393,35 @@ companyRouter.post(
   })
 );
 
+// HR Change Password: tells whether the employee has a login and whether it
+// still uses the standard password. Passwords are stored one-way (bcrypt), so
+// a password the employee changed can never be read back -- only the
+// standard one can be shown.
+companyRouter.get(
+  "/employees/:employeeCode/login-status",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.employeeCode).trim();
+    const employee = await EmployeeModel.findOne({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] } }).lean() as any;
+    if (!employee) throw new HttpError(404, "Employee not found");
+    const username = String(employee.employeeCode).toLowerCase();
+    const users = await UserModel.find({ $or: [{ username }, { tenantSlug, employeeCode: employee.employeeCode }] }).lean() as any[];
+    let isStandard = false;
+    for (const u of users) if (u.passwordHash && (await bcrypt.compare(DEFAULT_EMPLOYEE_PASSWORD, u.passwordHash))) { isStandard = true; break; }
+    res.json({
+      data: {
+        employeeCode: employee.employeeCode,
+        username,
+        hasLogin: users.length > 0,
+        active: users.some((u) => u.active !== false),
+        isStandardPassword: isStandard,
+        currentPassword: isStandard ? DEFAULT_EMPLOYEE_PASSWORD : null
+      }
+    });
+  })
+);
+
 // HR: create the employee's Field/Manager app login if it is missing, or reset
 // it back to the standard password. Username = employee code (lower case).
 companyRouter.post(
