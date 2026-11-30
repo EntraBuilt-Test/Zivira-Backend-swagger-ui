@@ -23,6 +23,7 @@ import { startDcrLockJob } from "./jobs/dcr-lock.job.js";
 import { runRound41Upgrade } from "./migrations/round41-upgrade.js";
 import { runDataCorrections } from "./seed/fix-data-corrections.js";
 import { repairReportingManagers } from "./utils/reporting-manager.js";
+import { migrateLegacyDefaultPasswords, DEFAULT_EMPLOYEE_PASSWORD } from "./utils/credentials.js";
 
 const app = express();
 
@@ -104,6 +105,12 @@ function startBackground() {
       .then((n) => console.log(`Reporting-manager repair: ${n} employee(s) re-linked`))
       .catch((err) => console.error("Reporting-manager repair failed (server is serving):", err));
   }, 12000);
+  // Standard password changed to "password": move logins still on the old standard.
+  setTimeout(() => {
+    migrateLegacyDefaultPasswords()
+      .then((n) => console.log(`Standard password update: ${n} login(s) now use "${DEFAULT_EMPLOYEE_PASSWORD}"`))
+      .catch((err) => console.error("Standard password update failed (server is serving):", err));
+  }, 15000);
   startDcrLockJob();
   startAutoApproveJob();
   startManagerDigestJob();

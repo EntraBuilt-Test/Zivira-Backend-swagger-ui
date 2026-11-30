@@ -27,6 +27,21 @@ const dispatchItemSchema = new Schema(
     // never fabricate a "received" figure before the rep confirms it.
     receivedQty: { type: Number, default: null, min: 0 },
     remarks: { type: String, trim: true, default: null },
+    // Parcel problems reported by the rep on receive (30 Nov 2026):
+    // receivedQty = items received in good condition; damagedQty = arrived
+    // damaged (photo required); missingQty = dispatch - received - damaged
+    // (bill image required); excessQty = more than dispatched.
+    damagedQty: { type: Number, default: 0, min: 0 },
+    missingQty: { type: Number, default: 0, min: 0 },
+    excessQty: { type: Number, default: 0, min: 0 },
+    issueNote: { type: String, trim: true, default: null },
+    damagedPhotoIds: { type: [String], default: [] },
+    billPhotoIds: { type: [String], default: [] },
+    issueStatus: { type: String, enum: ["NONE", "OPEN", "RESOLVED"], default: "NONE" },
+    issueReportedAt: { type: Date, default: null },
+    resolvedNote: { type: String, trim: true, default: null },
+    resolvedAt: { type: Date, default: null },
+    resolvedBy: { type: String, trim: true, default: null },
     // Round 48 -- Despatch upload layout (Despatch Date / Docket-LR No / Courier per line)
     despatchDate: { type: Date, default: null },
     docketNo: { type: String, trim: true, default: null },

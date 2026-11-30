@@ -100,7 +100,7 @@ seedRouter.post("/exact-10", asyncHandler(async (req, res) => {
 
 // Bootstrap seed for a FRESH database — creates the base login accounts
 // (adminzivira / superadminzivira, password "ziviramumbai"; mr-001 /
-// abm-001, password "Zivirachennai" — same standing convention as every
+// abm-001, password the standard password (DEFAULT_EMPLOYEE_PASSWORD) — same standing convention as every
 // other employee, see src/utils/credentials.ts), the zivira-labs tenant,
 // and platform module rows. Run this ONCE before /exact-10 when pointing
 // this service at a database that has never had src/seed.ts run against
@@ -114,7 +114,7 @@ seedRouter.post("/exact-10", asyncHandler(async (req, res) => {
 // Resets (or creates) a Field/Manager portal login account for EVERY
 // employee currently in the tenant's Employee Master — not just the fixed
 // canonical seed list — to the standing convention: username = Employee
-// Code (lowercased), password = "Zivirachennai" for every employee. Run
+// Code (lowercased), password = the standard password (DEFAULT_EMPLOYEE_PASSWORD) for every employee. Run
 // this once against the live database so Vacant MR Login - Access, and
 // every employee's own portal login, work with that known password
 // immediately; every employee created afterwards gets this automatically

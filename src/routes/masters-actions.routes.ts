@@ -81,8 +81,8 @@ mastersActionsRouter.post(
       // account existed, or one the migration endpoint hasn't reached yet,
       // gets one created here on demand instead of blocking Change Password
       // on a separate manual migration step. The account starts on the
-      // same Zivirachennai default every employee is documented to use, so
-      // "Old Password: Zivirachennai" on this screen still verifies for real
+      // same standard-password default every employee is documented to use, so
+      // "Old Password: standard-password" on this screen still verifies for real
       // against the account's actual bcrypt hash just below.
       await ensureEmployeeLoginAccount({
         employeeCode: employee.employeeCode,

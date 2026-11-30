@@ -1219,7 +1219,7 @@ async function verifyAllMastersHaveExactly10() {
 
 async function ensureDemoLoginsExist() {
   // Standing convention (see src/utils/credentials.ts): username =
-  // lowercased employee code, password = "Zivirachennai" for every
+  // lowercased employee code, password = the standard password (DEFAULT_EMPLOYEE_PASSWORD) for every
   // employee — supersedes the older "ziviramumbai" default so Vacant MR
   // Login - Access (and any employee's own portal login) works with a
   // single known, documented password.

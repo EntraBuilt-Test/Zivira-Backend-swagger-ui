@@ -16,12 +16,12 @@
 //
 // BUG FIX: mr-001 and abm-001 used to get a DIFFERENT password here
 // ("ziviramumbai") than the standing per-employee convention in
-// src/utils/credentials.ts (DEFAULT_EMPLOYEE_PASSWORD, "Zivirachennai").
+// src/utils/credentials.ts (DEFAULT_EMPLOYEE_PASSWORD, the standard password (DEFAULT_EMPLOYEE_PASSWORD)).
 // Both seed a UserModel row keyed by the SAME `username`, so whichever
 // ran last silently won — running /api/seed/exact-10 (which calls
 // ensureEmployeeLoginAccount for every employee, including MR-001 and
 // ABM-001) after /api/seed/base overwrote these two accounts' password
-// to "Zivirachennai" without anything on screen changing, so a user still
+// to the standard password (DEFAULT_EMPLOYEE_PASSWORD) without anything on screen changing, so a user still
 // typing the OLD "ziviramumbai" default (as pre-filled on the Field/Manager
 // login pages) got "Invalid credentials" even though the account exists
 // and is active. mr-001/abm-001 now use the SAME DEFAULT_EMPLOYEE_PASSWORD

@@ -43,6 +43,7 @@ import { DoctorBrandRatingModel } from "../models/doctor-brand-rating.model.js";
 import { ChemistCallModel } from "../models/chemist-call.model.js";
 import { DispatchModel } from "../models/dispatch.model.js";
 import { InventoryStockModel } from "../models/inventory-stock.model.js";
+import { DispatchIssuePhotoModel } from "../models/dispatch-issue-photo.model.js";
 import { FieldVisitLogModel } from "../models/field-visit-log.model.js";
 import { SurveyModel } from "../models/survey.model.js";
 import { SurveyQuestionModel } from "../models/survey-question.model.js";
@@ -2402,6 +2403,14 @@ fieldRouter.get("/dispatches/:id", asyncHandler(async (req, res) => {
         dispatchQty: it.dispatchQty,
         receivedQty: it.receivedQty,
         remarks: it.remarks,
+        damagedQty: (it as any).damagedQty ?? 0,
+        missingQty: (it as any).missingQty ?? 0,
+        excessQty: (it as any).excessQty ?? 0,
+        issueNote: (it as any).issueNote ?? null,
+        damagedPhotoCount: ((it as any).damagedPhotoIds ?? []).length,
+        billPhotoCount: ((it as any).billPhotoIds ?? []).length,
+        issueStatus: (it as any).issueStatus ?? "NONE",
+        resolvedNote: (it as any).resolvedNote ?? null,
         availableInventory: stockByCode.get(it.code) ?? 0
       }))
     }
@@ -2430,17 +2439,41 @@ fieldRouter.post("/dispatches/:id/received-date", asyncHandler(async (req, res) 
 
 const receiveItemSchema = z.object({
   code: z.string().min(1),
-  receivedQty: z.number().min(0),
+  receivedQty: z.number().int().min(0),            // received in good condition
+  damagedQty: z.number().int().min(0).optional().default(0),
+  issueNote: z.string().trim().max(1000).optional().nullable(),
+  damagedPhotoIds: z.array(z.string()).max(5).optional(),
+  billPhotoIds: z.array(z.string()).max(5).optional(),
   remarks: z.string().trim().optional().nullable()
 });
 const receiveDispatchSchema = z.object({ items: z.array(receiveItemSchema).min(1) });
 
-// POST /field/dispatches/:id/receive — the eye-icon detail screen's real
-// Submit: persists each line's Received Qty + Remarks, marks the dispatch
-// Received (setting receivedDate too if the rep never separately used the
-// calendar-icon modal), and increments this rep's real running
-// InventoryStockModel by each item's received qty — the actual "available
-// stock" other features would read, not a fabricated figure.
+// POST /field/dispatches/:id/photo -- one photo per call (keeps each request
+// under the 2 MB JSON limit). kind DAMAGED = damaged items, BILL = bill /
+// courier slip for missing items. Returns the photo id to send with /receive.
+const issuePhotoSchema = z.object({
+  code: z.string().min(1),
+  kind: z.enum(["DAMAGED", "BILL"]),
+  dataUrl: z.string().regex(/^data:image\/(jpeg|jpg|png|webp);base64,/, "Only JPG / PNG / WEBP images").max(1_600_000, "Image is too large")
+});
+fieldRouter.post("/dispatches/:id/photo", asyncHandler(async (req, res) => {
+  const tenantSlug = req.auth!.tenantSlug!;
+  const employee = await getFieldProfile(req.auth!.sub);
+  if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Dispatch not found");
+  const body = issuePhotoSchema.parse(req.body);
+  const dispatch = await DispatchModel.findOne({ _id: req.params.id, tenantSlug, employeeCode: employee.employeeCode }).select("items.code").lean() as any;
+  if (!dispatch) throw new HttpError(404, "Dispatch not found");
+  if (!dispatch.items.some((it: any) => it.code === body.code)) throw new HttpError(400, "This item is not in the parcel");
+  const mimeType = body.dataUrl.slice(5, body.dataUrl.indexOf(";"));
+  const photo = await DispatchIssuePhotoModel.create({ tenantSlug, dispatchId: String(req.params.id), employeeCode: employee.employeeCode, code: body.code, kind: body.kind, mimeType, dataUrl: body.dataUrl });
+  res.status(201).json({ data: { id: String(photo._id) } });
+}));
+
+// POST /field/dispatches/:id/receive -- saves each line: good qty, damaged qty
+// (photo required), missing qty = dispatch - good - damaged (bill image
+// required) and the rep's message. Marks the parcel Received and adds only the
+// GOOD qty to the rep's stock. Re-submitting adjusts stock by the difference
+// (it used to add the full qty again).
 fieldRouter.post("/dispatches/:id/receive", asyncHandler(async (req, res) => {
   const tenantSlug = req.auth!.tenantSlug!;
   const employee = await getFieldProfile(req.auth!.sub);
@@ -2449,28 +2482,64 @@ fieldRouter.post("/dispatches/:id/receive", asyncHandler(async (req, res) => {
   const dispatch = await DispatchModel.findOne({ _id: req.params.id, tenantSlug, employeeCode: employee.employeeCode });
   if (!dispatch) throw new HttpError(404, "Dispatch not found");
 
+  const wasReceived = dispatch.status === "Received";
   const byCode = new Map(body.items.map((it) => [it.code, it]));
-  for (const item of dispatch.items) {
+  const stockDelta = new Map<string, { name: string; delta: number }>();
+  let issues = 0;
+  for (const item of dispatch.items as any[]) {
     const submitted = byCode.get(item.code);
     if (!submitted) continue;
+    const damaged = submitted.damagedQty ?? 0;
+    const diff = item.dispatchQty - submitted.receivedQty - damaged;
+    const missing = Math.max(0, diff);
+    const excess = Math.max(0, -diff);
+    const damagedPhotoIds: string[] = submitted.damagedPhotoIds ?? item.damagedPhotoIds ?? [];
+    const billPhotoIds: string[] = submitted.billPhotoIds ?? item.billPhotoIds ?? [];
+    const note = submitted.issueNote?.trim() || null;
+    if (damaged > 0 && damagedPhotoIds.length === 0) throw new HttpError(400, `"${item.name}": add a photo of the damaged items.`);
+    if (missing > 0 && billPhotoIds.length === 0) throw new HttpError(400, `"${item.name}": ${missing} missing - add the bill image.`);
+    if ((damaged > 0 || missing > 0 || excess > 0) && !note) throw new HttpError(400, `"${item.name}": write a message about what happened.`);
+    const ids = [...damagedPhotoIds, ...billPhotoIds];
+    if (ids.length) {
+      const valid = ids.filter((x) => mongoose.isValidObjectId(x));
+      const found = await DispatchIssuePhotoModel.countDocuments({ _id: { $in: valid }, tenantSlug, dispatchId: String(dispatch._id), code: item.code });
+      if (found !== ids.length) throw new HttpError(400, `"${item.name}": a photo was not uploaded properly - attach it again.`);
+    }
+    const prevGood = wasReceived ? (item.receivedQty ?? 0) : 0;
+    stockDelta.set(item.code, { name: item.name, delta: submitted.receivedQty - prevGood });
+
+    const hasIssue = damaged > 0 || missing > 0 || excess > 0;
+    if (hasIssue) issues += 1;
     item.receivedQty = submitted.receivedQty;
-    item.remarks = submitted.remarks?.trim() || null;
+    item.damagedQty = damaged;
+    item.missingQty = missing;
+    item.excessQty = excess;
+    item.issueNote = note;
+    item.damagedPhotoIds = damagedPhotoIds;
+    item.billPhotoIds = billPhotoIds;
+    const parts = [missing > 0 ? "Short Qty Received" : "", damaged > 0 ? "Breakage" : "", excess > 0 ? "Excess" : ""].filter(Boolean);
+    item.remarks = parts.length ? parts.join(" + ") : (submitted.remarks?.trim() || null);
+    if (hasIssue) {
+      if (item.issueStatus !== "OPEN") { item.issueStatus = "OPEN"; item.issueReportedAt = new Date(); item.resolvedNote = null; item.resolvedAt = null; item.resolvedBy = null; }
+    } else {
+      item.issueStatus = "NONE";
+    }
   }
   dispatch.status = "Received";
   if (!dispatch.receivedDate) dispatch.receivedDate = new Date();
+  dispatch.markModified("items");
   await dispatch.save();
 
-  for (const item of dispatch.items) {
-    const submitted = byCode.get(item.code);
-    if (!submitted || submitted.receivedQty <= 0) continue;
+  for (const [code, { name, delta }] of stockDelta) {
+    if (!delta) continue;
     await InventoryStockModel.findOneAndUpdate(
-      { tenantSlug, employeeCode: employee.employeeCode, type: dispatch.type, code: item.code },
-      { $inc: { availableQty: submitted.receivedQty }, $set: { name: item.name } },
+      { tenantSlug, employeeCode: employee.employeeCode, type: dispatch.type, code },
+      { $inc: { availableQty: delta }, $set: { name } },
       { upsert: true }
     );
   }
 
-  await audit("FIELD_DISPATCH_RECEIVED", "Dispatch", String(dispatch._id), { tenantSlug, employeeCode: employee.employeeCode });
+  await audit("FIELD_DISPATCH_RECEIVED", "Dispatch", String(dispatch._id), { tenantSlug, employeeCode: employee.employeeCode, issues });
   res.json({ data: serializeDocument(dispatch) });
 }));
 

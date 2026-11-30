@@ -10,7 +10,12 @@ import { UserModel } from "../models/user.model.js";
 // why the Vacant MR Login - Access screen can safely pre-fill it without
 // ever reading anyone's actual stored passwordHash (those stay one-way
 // bcrypt hashes, exactly like every other password in this system).
-export const DEFAULT_EMPLOYEE_PASSWORD = "Zivirachennai";
+// Changed 30 Nov 2026 from "Zivirachennai" to "password" (client request).
+export const DEFAULT_EMPLOYEE_PASSWORD = "password";
+// Earlier standard passwords. Accounts still on one of these are moved to the
+// new standard once (see migrateLegacyDefaultPasswords); accounts whose owner
+// changed their own password are left alone.
+export const LEGACY_DEFAULT_PASSWORDS = ["Zivirachennai"];
 
 let cachedHash: string | null = null;
 async function defaultPasswordHash(): Promise<string> {
@@ -97,4 +102,30 @@ export async function ensureAllEmployeeCredentials(tenantSlug: string) {
     }
   }
   return { count, failed };
+}
+
+// One-time (idempotent) move of employee logins still on an old standard
+// password to the current DEFAULT_EMPLOYEE_PASSWORD. Only Field/Manager
+// (FIELD_FORCE) and ESS (EMPLOYEE) logins -- never admin accounts. Accounts
+// created in one process share one cached hash string, so each DISTINCT hash
+// is bcrypt-checked once (cheap even with hundreds of users).
+export async function migrateLegacyDefaultPasswords(): Promise<number> {
+  const users = await UserModel.find({ portal: { $in: ["FIELD_FORCE", "EMPLOYEE"] } }).select("_id passwordHash").lean() as Array<{ _id: unknown; passwordHash?: string }>;
+  const byHash = new Map<string, unknown[]>();
+  for (const u of users) {
+    if (!u.passwordHash) continue;
+    const list = byHash.get(u.passwordHash) ?? [];
+    list.push(u._id);
+    byHash.set(u.passwordHash, list);
+  }
+  const ids: unknown[] = [];
+  for (const [hash, list] of byHash) {
+    let legacy = false;
+    for (const pw of LEGACY_DEFAULT_PASSWORDS) if (await bcrypt.compare(pw, hash)) { legacy = true; break; }
+    if (legacy) ids.push(...list);
+  }
+  if (!ids.length) return 0;
+  const newHash = await defaultPasswordHash();
+  const r = await UserModel.updateMany({ _id: { $in: ids } }, { $set: { passwordHash: newHash } });
+  return r.modifiedCount ?? ids.length;
 }

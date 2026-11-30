@@ -76,6 +76,7 @@ import { SurveyQuestionModel } from "../models/survey-question.model.js";
 import { SurveyModel } from "../models/survey.model.js";
 import { SurveyAnswerModel } from "../models/survey-answer.model.js";
 import { DispatchModel } from "../models/dispatch.model.js";
+import { DispatchIssuePhotoModel } from "../models/dispatch-issue-photo.model.js";
 import { CampaignVisitModel } from "../models/campaign-visit.model.js";
 import { enrichTourPlansWithNames } from "../utils/enrich-tour-plans.js";
 import { enrichWithEmployeeNames } from "../utils/enrich-employee-names.js";
@@ -390,6 +391,72 @@ companyRouter.post(
     if (!employee) throw new HttpError(404, "Employee not found");
     await audit("EMPLOYEE_RESIGNED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode, leftDate: body.leftDate });
     res.json({ data: serializeDocument(employee) });
+  })
+);
+
+// ── Parcel receipt issues (30 Nov 2026) ─────────────────────────────
+// Sample / Input parcels a field rep received short, damaged or excess, with
+// the rep's message and photos (damaged items / bill for missing items).
+companyRouter.get(
+  "/dispatch-issues",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const status = String(req.query.status || "OPEN").toUpperCase();
+    const statuses = status === "ALL" ? ["OPEN", "RESOLVED"] : [status];
+    const q: Record<string, unknown> = { tenantSlug, "items.issueStatus": { $in: statuses } };
+    if (req.query.type === "SAMPLE" || req.query.type === "INPUT") q.type = req.query.type;
+    const dispatches = await DispatchModel.find(q).sort({ updatedAt: -1 }).limit(300).lean() as any[];
+    const photos = await DispatchIssuePhotoModel.find({ tenantSlug, dispatchId: { $in: dispatches.map((d) => String(d._id)) } }).select("_id dispatchId code kind").lean() as any[];
+    const rows: unknown[] = [];
+    for (const d of dispatches) {
+      for (const it of d.items ?? []) {
+        if (!statuses.includes(it.issueStatus)) continue;
+        const mine = photos.filter((p) => p.dispatchId === String(d._id) && p.code === it.code);
+        const keep = (ids: string[] = []) => ids.filter((id) => mine.some((p) => String(p._id) === id));
+        rows.push({
+          dispatchId: String(d._id), type: d.type, month: d.month, year: d.year, employeeCode: d.employeeCode, employeeName: d.employeeName,
+          receivedDate: d.receivedDate, code: it.code, name: it.name, dispatchQty: it.dispatchQty, receivedQty: it.receivedQty,
+          damagedQty: it.damagedQty ?? 0, missingQty: it.missingQty ?? 0, excessQty: it.excessQty ?? 0, issueNote: it.issueNote,
+          damagedPhotoIds: keep(it.damagedPhotoIds), billPhotoIds: keep(it.billPhotoIds), issueStatus: it.issueStatus,
+          issueReportedAt: it.issueReportedAt, resolvedNote: it.resolvedNote, resolvedAt: it.resolvedAt, resolvedBy: it.resolvedBy
+        });
+      }
+    }
+    res.json({ data: rows });
+  })
+);
+
+companyRouter.get(
+  "/dispatch-issues/photos/:id",
+  asyncHandler(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Photo not found");
+    const photo = await DispatchIssuePhotoModel.findOne({ _id: req.params.id, tenantSlug: req.auth!.tenantSlug! }).lean() as any;
+    if (!photo) throw new HttpError(404, "Photo not found");
+    const base64 = String(photo.dataUrl).split(",")[1] ?? "";
+    res.setHeader("Content-Type", photo.mimeType || "image/jpeg");
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.send(Buffer.from(base64, "base64"));
+  })
+);
+
+companyRouter.patch(
+  "/dispatch-issues/:dispatchId/:code",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({ status: z.enum(["OPEN", "RESOLVED"]), note: z.string().trim().max(1000).optional().nullable() }).parse(req.body);
+    if (!mongoose.isValidObjectId(req.params.dispatchId)) throw new HttpError(404, "Parcel not found");
+    const d = await DispatchModel.findOne({ _id: req.params.dispatchId, tenantSlug });
+    if (!d) throw new HttpError(404, "Parcel not found");
+    const item = (d.items as any[]).find((it) => it.code === req.params.code);
+    if (!item || item.issueStatus === "NONE") throw new HttpError(404, "Issue not found");
+    item.issueStatus = body.status;
+    item.resolvedNote = body.status === "RESOLVED" ? (body.note?.trim() || null) : null;
+    item.resolvedAt = body.status === "RESOLVED" ? new Date() : null;
+    item.resolvedBy = body.status === "RESOLVED" ? String(req.auth!.sub) : null;
+    d.markModified("items");
+    await d.save();
+    await audit("DISPATCH_ISSUE_" + body.status, "Dispatch", String(d._id), { tenantSlug, code: item.code });
+    res.json({ data: { ok: true } });
   })
 );
 
