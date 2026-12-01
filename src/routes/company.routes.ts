@@ -234,7 +234,7 @@ companyRouter.use((req, _res, next) => { if (req.method !== "GET") clearCache();
 // and the employee / leave / holiday bulk uploads. Admin can still view them.
 const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation"]);
 companyRouter.use("/masters/employees", (req, res, next) => (req.method === "GET" ? next() : hrOnly(req, res, next)));
-companyRouter.use("/masters/optionsChangePassword", (req, res, next) => (req.method === "GET" ? next() : hrOnly(req, res, next)));
+// Change Password is allowed from both Admin and HR (30 Nov 2026).
 companyRouter.use("/upload-tools", (req, res, next) => {
   const m = /^\/([^/]+)\/import\/?$/.exec(req.path);
   return req.method === "POST" && m && HR_UPLOAD_TOOLS.has(m[1]) ? hrOnly(req, res, next) : next();
@@ -466,7 +466,6 @@ companyRouter.patch(
 // standard one can be shown.
 companyRouter.get(
   "/employees/:employeeCode/login-status",
-  hrOnly,
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
     const code = String(req.params.employeeCode).trim();
@@ -493,7 +492,6 @@ companyRouter.get(
 // it back to the standard password. Username = employee code (lower case).
 companyRouter.post(
   "/employees/:employeeCode/reset-login",
-  hrOnly,
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
     const code = String(req.params.employeeCode).trim();
