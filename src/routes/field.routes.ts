@@ -720,8 +720,10 @@ fieldRouter.get("/branches/lookup", asyncHandler(async (req, res) => {
 }));
 
 // ── PRD 12.1 — Tour Plan (MR side: submit + view own) ──
+// Sunday is the weekly holiday: a Tour Plan Day can never be on a Sunday.
+const isSundayDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && new Date(`${d}T00:00:00Z`).getUTCDay() === 0;
 const tourPlanLocationSchema = z.object({
-  date: z.string(),
+  date: z.string().refine((d) => !isSundayDate(d), (d) => ({ message: `${d.split("-").reverse().join("-")} is a Sunday (holiday). Tour Plan cannot have Sunday.` })),
   area: z.string(),
   town: z.string(),
   purpose: z.string().optional().default("")
