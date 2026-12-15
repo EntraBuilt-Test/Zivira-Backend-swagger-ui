@@ -8,6 +8,8 @@
 import * as XLSX from "xlsx";
 import ExcelJS from "exceljs";
 import { EmployeeModel } from "../models/employee.model.js";
+import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
+import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { UserModel } from "../models/user.model.js";
 import { ensureEmployeeLoginAccount } from "./credentials.js";
 import { DoctorModel } from "../models/doctor.model.js";
@@ -884,7 +886,79 @@ const hrEmployeeMaster: Tool = {
   }
 };
 
-export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster];
+// ── HR CTC / salary upload (HR portal, Dec 2026) ──────────────────────────
+// One row per employee: the CURRENT salary breakup and, optionally, the
+// REVISION ("New ..." columns + "Revision From"). Saves both to EmployeeCtc
+// and creates the matching Salary Structures that Run Payroll uses
+// (monthly gross as CTC; Basic / HRA / rest as percentages of it).
+const CTC_PARTS: [string, string][] = [["Basic", "basic"], ["HRA", "hra"], ["Edu", "edu"], ["Medical", "medical"], ["Uniform", "uniform"], ["Bonus", "bonus"], ["LTA", "lta"], ["Supplementary Allowance", "supplementary"], ["Gross Monthly", "grossMonthly"], ["Gross Annual", "grossAnnual"], ["PF", "pf"], ["Bonus Calculation", "bonusAnnual"], ["Gratuity Calculation", "gratuityAnnual"], ["LTA Annual", "ltaAnnual"], ["Total CTC", "totalCtc"]];
+const hrCtc: Tool = {
+  key: "hr-ctc", title: "HR CTC / Salary Upload", group: "Upload",
+  headers: ["Employee Code", "Employee Name", "Region", "Salary From", ...CTC_PARTS.map(([h]) => h), "Revision From", ...CTC_PARTS.map(([h]) => `New ${h}`)],
+  required: ["Employee Code", "Gross Monthly"],
+  dateHeaders: ["Salary From", "Revision From"], templateSheet: "CTC",
+  aliases: A({ "Emp Code": "Employee Code", "Employeecode": "Employee Code", "Supplimentary Allowance": "Supplementary Allowance", "New Supplimentary Allowance": "New Supplementary Allowance" }),
+  note: "Key = Employee Code (must already exist). Current salary + optional revision ('New ...' columns, 'Revision From' date). Creates the payroll salary structures too.",
+  async load(tenant) { return loadEmployees(tenant); },
+  check(g, ctx) {
+    const errors: Er[] = []; const warnings: string[] = [];
+    const code = reqd(g, "Employee Code", errors).replace(/\s+/g, "").toUpperCase();
+    const emp = code ? ctx.byCode.get(codeKey(code)) : null;
+    if (code && !emp) errors.push({ field: "Employee Code", reason: `employee ${code} not found - load the Employee Master first` });
+    const block = (prefix: string) => {
+      const out: Record<string, number> = {}; let any = false;
+      for (const [h, k] of CTC_PARTS) {
+        const raw = g(prefix + h);
+        if (raw === "") { out[k] = 0; continue; }
+        if (/^#/.test(raw)) { errors.push({ field: prefix + h, reason: `has an Excel error (${raw}) - fix the number` }); continue; }
+        const n = num(raw);
+        if (n === null || Number.isNaN(n)) { errors.push({ field: prefix + h, reason: `"${raw}" is not a number` }); continue; }
+        out[k] = Math.round(n * 100) / 100; if (n) any = true;
+      }
+      return any ? out : null;
+    };
+    const current = block("");
+    if (!current || !current.grossMonthly) errors.push({ field: "Gross Monthly", reason: "required (monthly gross salary)" });
+    const salaryFrom = dateField(g, "Salary From", errors, false);
+    const revision = block("New ");
+    const revisionFrom = dateField(g, "Revision From", errors, false);
+    if (revision && !revision.grossMonthly) errors.push({ field: "New Gross Monthly", reason: "required when the revision columns are filled" });
+    if (revision && !revisionFrom) errors.push({ field: "Revision From", reason: "required when the revision columns are filled (dd/mm/yyyy)" });
+    const name = g("Employee Name");
+    if (emp && name && !samePerson(emp.name, name)) warnings.push(`name "${name}" differs from ${code} "${emp.name}" in the system - check the code`);
+    return { errors, warnings, key: codeKey(code), value: { code: emp?.employeeCode || code, region: g("Region"), current, salaryFrom, revision, revisionFrom, joinDate: (emp as any)?.joinDate || null } };
+  },
+  async apply(tenant, items) {
+    const warnings: { row: number; reason: string }[] = [];
+    const structureOf = async (code: string, c: Record<string, number>, from: Date) => {
+      const gross = c.grossMonthly;
+      const basicPercent = Math.round((c.basic / gross) * 10000) / 100;
+      const hraPercent = Math.round((c.hra / gross) * 10000) / 100;
+      const allowancePercent = Math.round((100 - basicPercent - hraPercent) * 100) / 100;
+      await SalaryStructureModel.updateOne(
+        { tenantSlug: tenant, employeeCode: code, effectiveFrom: from },
+        { $set: { ctc: Math.round(gross), basicPercent, hraPercent, allowancePercent, status: "ACTIVE" } },
+        { upsert: true }
+      );
+    };
+    const res = await catching(items, async (v) => {
+      const cur = await upsert(EmployeeCtcModel, { tenantSlug: tenant, employeeCode: v.code, version: "CURRENT" }, { ...v.current, label: "Current", region: v.region, effectiveFrom: v.salaryFrom || null });
+      const curFrom: Date = v.salaryFrom || (v.joinDate ? new Date(v.joinDate) : new Date(Date.UTC(2025, 3, 1)));
+      await structureOf(v.code, v.current, v.revision && v.revisionFrom && curFrom >= v.revisionFrom ? new Date(v.revisionFrom.getTime() - 86400000) : curFrom);
+      if (v.revision) {
+        await upsert(EmployeeCtcModel, { tenantSlug: tenant, employeeCode: v.code, version: "REVISION" }, { ...v.revision, label: `Revision from ${dmy(v.revisionFrom)}`, region: v.region, effectiveFrom: v.revisionFrom });
+        await structureOf(v.code, v.revision, v.revisionFrom);
+      } else {
+        await EmployeeCtcModel.deleteOne({ tenantSlug: tenant, employeeCode: v.code, version: "REVISION" });
+      }
+      return cur;
+    });
+    warnings.push({ row: 0, reason: "Payroll salary structures created / updated (monthly gross as CTC; Basic and HRA as % of it)." });
+    return { ...res, warnings };
+  }
+};
+
+export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster, hrCtc];
 export const getTool = (key: string) => TOOLS.find((t) => t.key === key);
 
 // ── file parsing (server) ─────────────────────────────────────────────────

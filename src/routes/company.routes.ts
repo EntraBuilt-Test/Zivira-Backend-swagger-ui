@@ -76,6 +76,7 @@ import { SurveyQuestionModel } from "../models/survey-question.model.js";
 import { SurveyModel } from "../models/survey.model.js";
 import { SurveyAnswerModel } from "../models/survey-answer.model.js";
 import { DispatchModel } from "../models/dispatch.model.js";
+import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
 import { DispatchIssuePhotoModel } from "../models/dispatch-issue-photo.model.js";
 import { CampaignVisitModel } from "../models/campaign-visit.model.js";
 import { enrichTourPlansWithNames } from "../utils/enrich-tour-plans.js";
@@ -232,7 +233,7 @@ companyRouter.use(requireAuth, requireCompanyAdmin);
 companyRouter.use((req, _res, next) => { if (req.method !== "GET") clearCache(); next(); });
 // HR-only work (see hrOnly below): employee master writes, Change Password,
 // and the employee / leave / holiday bulk uploads. Admin can still view them.
-const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation", "hr-employee-master"]);
+const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation", "hr-employee-master", "hr-ctc"]);
 companyRouter.use("/masters/employees", (req, res, next) => (req.method === "GET" ? next() : hrOnly(req, res, next)));
 // Change Password is allowed from both Admin and HR (30 Nov 2026).
 companyRouter.use("/upload-tools", (req, res, next) => {
@@ -459,6 +460,16 @@ companyRouter.patch(
     await d.save();
     await audit("DISPATCH_ISSUE_" + body.status, "Dispatch", String(d._id), { tenantSlug, code: item.code });
     res.json({ data: { ok: true } });
+  })
+);
+
+// HR: an employee's CTC breakup (current + revision) loaded by the CTC upload.
+companyRouter.get(
+  "/employees/:employeeCode/ctc",
+  asyncHandler(async (req, res) => {
+    const code = String(req.params.employeeCode).trim();
+    const rows = await EmployeeCtcModel.find({ tenantSlug: req.auth!.tenantSlug!, employeeCode: { $in: [code, code.toUpperCase()] } }).sort({ version: 1 }).lean();
+    res.json({ data: rows.map(serializeDocument) });
   })
 );
 
