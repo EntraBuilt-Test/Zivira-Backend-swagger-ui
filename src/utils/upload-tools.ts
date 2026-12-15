@@ -9,6 +9,7 @@ import * as XLSX from "xlsx";
 import ExcelJS from "exceljs";
 import { EmployeeModel } from "../models/employee.model.js";
 import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
+import { OrgVacancyModel } from "../models/org-vacancy.model.js";
 import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { UserModel } from "../models/user.model.js";
 import { ensureEmployeeLoginAccount } from "./credentials.js";
@@ -958,7 +959,73 @@ const hrCtc: Tool = {
   }
 };
 
-export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster, hrCtc];
+// ── HR Reporting Managers upload (Organogram, Dec 2026) ───────────────────
+// Employee Code + Manager Code per row sets who reports to whom. Manager Code
+// "NONE" (or "-") = top of the chart (no manager); empty = leave as it is.
+// Rows with Employee Code = VACANT are open posts (Designation, Division, HQ,
+// Manager Code); when the file has VACANT rows they replace all saved posts.
+const hrReporting: Tool = {
+  key: "hr-reporting", title: "HR Reporting Managers Upload", group: "Upload",
+  headers: ["Employee Code", "Manager Code", "Designation", "Division", "HQ", "Name in organogram"],
+  required: ["Employee Code", "Manager Code"], dateHeaders: [], templateSheet: "Reporting",
+  aliases: A({ "Emp Code": "Employee Code", "Employeecode": "Employee Code", "Reporting Manager Code": "Manager Code", "L1 Reporting manager employeecode": "Manager Code" }),
+  note: "Employee Code + Manager Code. Manager Code NONE = top of the chart; empty = unchanged. Employee Code VACANT = open post (Designation, Division, HQ, Manager Code).",
+  async load(tenant) { return loadEmployees(tenant); },
+  check(g, ctx, rowNo) {
+    const errors: Er[] = []; const warnings: string[] = [];
+    const code = g("Employee Code").replace(/\s+/g, "").toUpperCase();
+    const mgrRaw = g("Manager Code").replace(/\s+/g, "").toUpperCase();
+    if (!code) { errors.push({ field: "Employee Code", reason: "required" }); return { errors, key: `row${rowNo}` }; }
+    const clear = /^(NONE|-+|TOP|NIL)$/.test(mgrRaw);
+    const mgr = mgrRaw && !clear ? ctx.byCode.get(codeKey(mgrRaw)) : null;
+    if (mgrRaw && !clear && !mgr) errors.push({ field: "Manager Code", reason: `manager ${mgrRaw} not found` });
+    if (code === "VACANT") {
+      const desig = g("Designation");
+      if (!desig) errors.push({ field: "Designation", reason: "required for a VACANT post" });
+      return { errors, warnings, key: `vacant${rowNo}`, value: { vacant: true, designation: desig.toUpperCase(), division: g("Division") ? titleCase(g("Division")) : "", hq: g("HQ"), managerCode: mgr?.employeeCode || null } };
+    }
+    const emp = ctx.byCode.get(codeKey(code));
+    if (!emp) errors.push({ field: "Employee Code", reason: `employee ${code} not found` });
+    if (emp && mgr && codeKey(emp.employeeCode) === codeKey(mgr.employeeCode)) errors.push({ field: "Manager Code", reason: "an employee cannot report to themselves" });
+    if (!mgrRaw) warnings.push(`${code}: Manager Code empty - manager left unchanged`);
+    return { errors, warnings, key: codeKey(code), value: { vacant: false, code: emp?.employeeCode || code, mgr: clear ? "" : mgr?.employeeCode ?? null } };
+  },
+  async apply(tenant, items) {
+    const warnings: { row: number; reason: string }[] = [];
+    const errors: RowErr[] = [];
+    // final manager map = DB + this file, to refuse loops (A -> B -> A)
+    const all = (await EmployeeModel.find({ tenantSlug: tenant }).select("employeeCode reportingManager").lean()) as any[];
+    const mgrOf = new Map(all.map((e) => [codeKey(e.employeeCode), e.reportingManager ? codeKey(e.reportingManager) : ""]));
+    for (const it of items) if (!it.value.vacant && it.value.mgr !== null) mgrOf.set(codeKey(it.value.code), it.value.mgr ? codeKey(it.value.mgr) : "");
+    const loops = new Set<string>();
+    for (const it of items) {
+      if (it.value.vacant || !it.value.mgr) continue;
+      const start = codeKey(it.value.code); let cur = mgrOf.get(start) || ""; let steps = 0;
+      while (cur && steps < 50) { if (cur === start) { loops.add(start); break; } cur = mgrOf.get(cur) || ""; steps++; }
+    }
+    let inserted = 0, updated = 0; const outcomes: { row: number; outcome: "inserted" | "updated" }[] = [];
+    const vacRows = items.filter((i) => i.value.vacant);
+    if (vacRows.length) {
+      const removed = await OrgVacancyModel.deleteMany({ tenantSlug: tenant });
+      for (const it of vacRows) {
+        const v = it.value;
+        await OrgVacancyModel.create({ tenantSlug: tenant, designation: v.designation, division: v.division, hq: v.hq, managerCode: v.managerCode });
+        inserted++; outcomes.push({ row: it.row, outcome: "inserted" });
+      }
+      warnings.push({ row: 0, reason: `${vacRows.length} VACANT post(s) saved (replacing ${removed.deletedCount} saved before)` });
+    }
+    for (const it of items) {
+      const v = it.value; if (v.vacant) continue;
+      if (loops.has(codeKey(v.code))) { errors.push({ row: it.row, field: "Manager Code", reason: "this would make a loop (the manager reports back to this employee)" }); continue; }
+      if (v.mgr === null) { updated++; outcomes.push({ row: it.row, outcome: "updated" }); continue; }
+      await EmployeeModel.updateOne({ tenantSlug: tenant, employeeCode: v.code }, { $set: { reportingManager: v.mgr || null } });
+      updated++; outcomes.push({ row: it.row, outcome: "updated" });
+    }
+    return { inserted, updated, errors, warnings, outcomes };
+  }
+};
+
+export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster, hrCtc, hrReporting];
 export const getTool = (key: string) => TOOLS.find((t) => t.key === key);
 
 // ── file parsing (server) ─────────────────────────────────────────────────

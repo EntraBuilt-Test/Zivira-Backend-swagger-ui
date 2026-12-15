@@ -77,6 +77,7 @@ import { SurveyModel } from "../models/survey.model.js";
 import { SurveyAnswerModel } from "../models/survey-answer.model.js";
 import { DispatchModel } from "../models/dispatch.model.js";
 import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
+import { OrgVacancyModel } from "../models/org-vacancy.model.js";
 import { DispatchIssuePhotoModel } from "../models/dispatch-issue-photo.model.js";
 import { CampaignVisitModel } from "../models/campaign-visit.model.js";
 import { enrichTourPlansWithNames } from "../utils/enrich-tour-plans.js";
@@ -233,7 +234,7 @@ companyRouter.use(requireAuth, requireCompanyAdmin);
 companyRouter.use((req, _res, next) => { if (req.method !== "GET") clearCache(); next(); });
 // HR-only work (see hrOnly below): employee master writes, Change Password,
 // and the employee / leave / holiday bulk uploads. Admin can still view them.
-const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation", "hr-employee-master", "hr-ctc"]);
+const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation", "hr-employee-master", "hr-ctc", "hr-reporting"]);
 companyRouter.use("/masters/employees", (req, res, next) => (req.method === "GET" ? next() : hrOnly(req, res, next)));
 // Change Password is allowed from both Admin and HR (30 Nov 2026).
 companyRouter.use("/upload-tools", (req, res, next) => {
@@ -344,6 +345,9 @@ companyRouter.patch(
       const rm = await resolveReportingManagerCode(tenantSlug, body.reportingManager);
       if (rm.error) throw new HttpError(400, rm.error);
       body.reportingManager = rm.code ?? undefined;
+      if (body.reportingManager && await managerLoop(tenantSlug, req.params.employeeCode, body.reportingManager)) {
+        throw new HttpError(400, "This manager reports (directly or higher up) to this employee - that would make a loop.");
+      }
     }
     const patch: Record<string, unknown> = { ...body };
     // Round 60 -- "Complete details" of an auto-created manager stub: setting the real employeeCode renames the stub and re-links every
@@ -459,6 +463,85 @@ companyRouter.patch(
     d.markModified("items");
     await d.save();
     await audit("DISPATCH_ISSUE_" + body.status, "Dispatch", String(d._id), { tenantSlug, code: item.code });
+    res.json({ data: { ok: true } });
+  })
+);
+
+// ── Organogram (HR, Dec 2026) ─────────────────────────────────────────
+// true when `managerCode` (or anyone above it) already reports to `employeeCode`
+async function managerLoop(tenantSlug: string, employeeCode: string, managerCode: string): Promise<boolean> {
+  const all = (await EmployeeModel.find({ tenantSlug }).select("employeeCode reportingManager").lean()) as any[];
+  const up = new Map(all.map((e) => [String(e.employeeCode).toUpperCase(), e.reportingManager ? String(e.reportingManager).toUpperCase() : ""]));
+  const target = employeeCode.toUpperCase();
+  let cur = managerCode.toUpperCase(); let steps = 0;
+  while (cur && steps < 60) { if (cur === target) return true; cur = up.get(cur) || ""; steps++; }
+  return false;
+}
+
+// Everything the Organogram page draws: active employees (who reports to whom) + open VACANT posts.
+companyRouter.get(
+  "/org-chart",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const [employees, vacancies] = await Promise.all([
+      EmployeeModel.find({ tenantSlug, status: "ACTIVE" }).select("employeeCode name designation division territory state role reportingManager employmentStatus joinDate").lean(),
+      OrgVacancyModel.find({ tenantSlug }).sort({ createdAt: 1 }).lean()
+    ]);
+    res.json({ data: { employees: (employees as any[]).map(serializeDocument), vacancies: (vacancies as any[]).map(serializeDocument) } });
+  })
+);
+
+// Mass Transfer: every active person (and VACANT post) under one manager moves to another.
+companyRouter.post(
+  "/org-chart/mass-transfer",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({ fromCode: z.string().trim().min(1), toCode: z.string().trim().min(1) }).parse(req.body);
+    if (body.fromCode.toUpperCase() === body.toCode.toUpperCase()) throw new HttpError(400, "Choose two different managers.");
+    const to = await EmployeeModel.findOne({ tenantSlug, employeeCode: { $in: [body.toCode, body.toCode.toUpperCase()] }, status: "ACTIVE" }).lean() as any;
+    if (!to) throw new HttpError(404, "New manager not found");
+    const team = (await EmployeeModel.find({ tenantSlug, status: "ACTIVE", reportingManager: { $in: [body.fromCode, body.fromCode.toUpperCase()] } }).select("employeeCode").lean()) as any[];
+    for (const t of team) if (await managerLoop(tenantSlug, t.employeeCode, to.employeeCode)) throw new HttpError(400, `${to.name} reports to ${t.employeeCode} - moving the team would make a loop.`);
+    const r = await EmployeeModel.updateMany({ tenantSlug, status: "ACTIVE", reportingManager: { $in: [body.fromCode, body.fromCode.toUpperCase()] } }, { $set: { reportingManager: to.employeeCode } });
+    const v = await OrgVacancyModel.updateMany({ tenantSlug, managerCode: { $in: [body.fromCode, body.fromCode.toUpperCase()] } }, { $set: { managerCode: to.employeeCode } });
+    await audit("ORG_MASS_TRANSFER", "Employee", body.fromCode, { tenantSlug, from: body.fromCode, to: to.employeeCode, moved: r.modifiedCount });
+    res.json({ data: { moved: r.modifiedCount, vacanciesMoved: v.modifiedCount } });
+  })
+);
+
+// VACANT posts: add / change / remove (HR).
+const vacancySchema = z.object({
+  designation: z.string().trim().min(1), division: z.string().trim().optional().default(""), hq: z.string().trim().optional().default(""),
+  state: z.string().trim().optional().default(""), managerCode: z.string().trim().optional().nullable(), note: z.string().trim().optional().default("")
+});
+companyRouter.post(
+  "/org-vacancies",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const body = vacancySchema.parse(req.body);
+    const row = await OrgVacancyModel.create({ ...body, designation: body.designation.toUpperCase(), tenantSlug: req.auth!.tenantSlug! });
+    res.status(201).json({ data: serializeDocument(row) });
+  })
+);
+companyRouter.patch(
+  "/org-vacancies/:id",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Post not found");
+    const body = vacancySchema.partial().parse(req.body);
+    if (body.designation) body.designation = body.designation.toUpperCase();
+    const row = await OrgVacancyModel.findOneAndUpdate({ _id: req.params.id, tenantSlug: req.auth!.tenantSlug! }, { $set: body }, { new: true });
+    if (!row) throw new HttpError(404, "Post not found");
+    res.json({ data: serializeDocument(row) });
+  })
+);
+companyRouter.delete(
+  "/org-vacancies/:id",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Post not found");
+    await OrgVacancyModel.deleteOne({ _id: req.params.id, tenantSlug: req.auth!.tenantSlug! });
     res.json({ data: { ok: true } });
   })
 );
