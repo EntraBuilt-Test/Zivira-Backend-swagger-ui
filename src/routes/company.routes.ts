@@ -389,6 +389,8 @@ companyRouter.post(
       { new: true }
     );
     if (!employee) throw new HttpError(404, "Employee not found");
+    // a resigned employee can no longer log in (login requires an active user)
+    { const c = String(employee.employeeCode); await UserModel.updateMany({ tenantSlug, portal: { $in: ["FIELD_FORCE", "EMPLOYEE"] }, $or: [{ employeeCode: { $in: [c, c.toUpperCase(), c.toLowerCase()] } }, { username: c.toLowerCase() }] }, { $set: { active: false } }); }
     await audit("EMPLOYEE_RESIGNED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode, leftDate: body.leftDate });
     res.json({ data: serializeDocument(employee) });
   })

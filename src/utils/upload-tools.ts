@@ -789,13 +789,27 @@ const titleCase = (s: string) => s.toLowerCase().replace(/\b([a-z])/g, (m) => m.
 const stateOf = (s: string) => { const k = nm(s); return k ? STATE_FIX[k] || STATE_FIX[k.replace(/ /g, "")] || titleCase(s.trim()) : ""; };
 const nameTokens = (s: unknown) => new Set(nm(s).split(" ").filter((t) => t.length >= 3));
 const samePerson = (a: unknown, b: unknown) => { const x = nameTokens(a), y = nameTokens(b); if (!x.size || !y.size) return true; for (const t of x) if (y.has(t)) return true; const ca = nm(a).replace(/ /g, ""), cb = nm(b).replace(/ /g, ""); return ca.includes(cb) || cb.includes(ca); };
+// employee logins (Field / Manager / ESS) of the given codes, whatever the letter case
+const loginFilter = (tenant: string, codes: string[]) => {
+  const all = [...new Set(codes.flatMap((c) => [c, c.toUpperCase(), c.toLowerCase()]))];
+  return { tenantSlug: tenant, portal: { $in: ["FIELD_FORCE", "EMPLOYEE"] }, $or: [{ employeeCode: { $in: all } }, { username: { $in: codes.map((c) => c.toLowerCase()) } }] };
+};
 const hrEmployeeMaster: Tool = {
   key: "hr-employee-master", title: "HR Employee Master Upload", group: "Upload",
   headers: ["Employeecode", "EmployeeName", "Date of Birth", "emailid", "mobilecontactnumber", "division", "rolename", "joindate", "address1", "landmark", "location", "city", "State name", "country", "postalcode", "HQ /Territory", "Employee Status", "Reporting Manager Code", "Gender"],
   required: ["Employeecode", "EmployeeName", "rolename", "HQ /Territory"],
   dateHeaders: ["Date of Birth", "joindate"], templateSheet: "Employee",
   aliases: A({ "Employee Code": "Employeecode", "Emp Code": "Employeecode", "Employee Name": "EmployeeName", "Name": "EmployeeName", "DOB": "Date of Birth", "Email": "emailid", "Email ID": "emailid", "Mobile": "mobilecontactnumber", "Mobile Number": "mobilecontactnumber", "Designation": "rolename", "Role": "rolename", "DOJ": "joindate", "Date of Joining": "joindate", "State": "State name", "Pincode": "postalcode", "HQ": "HQ /Territory", "Territory": "HQ /Territory", "Status": "Employee Status" }),
-  note: "Key = Employee code. Blank cells keep the existing value. Reporting manager is kept unless 'Reporting Manager Code' (or the L1 column) holds a real employee code. 'Employee Status' = Confirmed / Probation / Trainee.",
+  note: "Key = Employee code. Blank cells keep the existing value. Reporting manager is kept unless 'Reporting Manager Code' (or the L1 column) holds a real employee code. 'Employee Status' = Confirmed / Probation / Trainee. 'Deactivate' switches off every employee NOT in the file (status Inactive, login off); their history stays.",
+  // "Switch off employees not in this file": everyone goes Inactive (login off) first; the upload then re-activates every row in the file.
+  async deactivate(tenant) {
+    const active = (await EmployeeModel.find({ tenantSlug: tenant, status: "ACTIVE" }).select("employeeCode").lean()) as any[];
+    if (!active.length) return 0;
+    const now = new Date();
+    await EmployeeModel.updateMany({ tenantSlug: tenant, status: "ACTIVE" }, { $set: { status: "INACTIVE", deactivatedAt: now } });
+    await UserModel.updateMany(loginFilter(tenant, active.map((e) => String(e.employeeCode))), { $set: { active: false } });
+    return active.length;
+  },
   async load(tenant) {
     const ctx: any = await loadEmployees(tenant);
     const divs = (await EmployeeModel.distinct("division", { tenantSlug: tenant })) as string[];
@@ -845,7 +859,7 @@ const hrEmployeeMaster: Tool = {
       }
     };
   },
-  async apply(tenant, items) {
+  async apply(tenant, items, _ctx, opts) {
     const warnings: { row: number; reason: string }[] = [];
     let loginsCreated = 0;
     const res = await catching(items, async (v) => {
@@ -855,7 +869,9 @@ const hrEmployeeMaster: Tool = {
       put("employmentStatus", v.employmentStatus); put("reportingManager", v.mgrCode); put("gender", v.gender);
       put("address1", v.address1); put("landmark", v.landmark); put("location", v.location); put("city", v.city); put("state", v.state);
       put("country", v.country); put("postalCode", v.postalCode);
+      if (opts?.deactivate) { set.status = "ACTIVE"; set.deactivatedAt = null; }
       const r = await upsert(EmployeeModel, { tenantSlug: tenant, employeeCode: v.code }, set, () => ({ status: "ACTIVE", division: v.division || "General" }));
+      if (opts?.deactivate) await UserModel.updateMany(loginFilter(tenant, [v.code]), { $set: { active: true } });
       if (!(await UserModel.exists({ username: String(v.code).toLowerCase() }))) {
         await ensureEmployeeLoginAccount({ employeeCode: v.code, name: v.name, role: v.role, tenantSlug: tenant });
         loginsCreated++;
