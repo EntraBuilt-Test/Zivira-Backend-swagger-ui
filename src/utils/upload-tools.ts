@@ -844,7 +844,8 @@ const hrEmployeeMaster: Tool = {
     const existing = code ? ctx.byCode.get(codeKey(code)) : null;
     if (existing && name && !samePerson(existing.name, name)) errors.push({ field: "Employeecode", reason: `code ${code} already belongs to "${existing.name}" in the system - check the code` });
     const divRaw = g("division").trim();
-    const division = divRaw ? ctx.divisionByKey.get(nm(divRaw)) || titleCase(divRaw) : "";
+    // one spelling per division (ZIVIRA / zivira -> Zivira), so lists and counts do not split by letter case
+    const division = divRaw ? titleCase(divRaw) : "";
     let role = desig ? roleFromDesignation(desig) : "OTHER";
     if (role === "OTHER" && existing?.role && existing.role !== "OTHER") role = existing.role;   // keep a known manager/rep role
     const gender = g("Gender").trim();
