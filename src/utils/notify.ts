@@ -232,6 +232,32 @@ export async function notifyOnboardingCredentials(params: {
   });
 }
 
+// Dec 2026 -- onboarding now happens inside the employee's own app (Field app for BE/MR, Manager app for
+// ABM and above). One mail with the app link + username + temporary password; returns the REAL delivery
+// result so HR sees if the mail failed (and why) instead of "sent".
+export async function notifyAppOnboarding(params: {
+  toEmail?: string | null; toName?: string | null; username: string; tempPassword: string; appName: string; appUrl: string; tenantSlug?: string | null;
+}): Promise<{ ok: boolean; error?: string; to?: string }> {
+  const { toEmail, toName, username, tempPassword, appName, appUrl } = params;
+  if (!toEmail) return { ok: false, error: "No Email ID on file for this employee" };
+  const r = await sendEmail({
+    to: toEmail, toName, tenantSlug: params.tenantSlug, mailType: "onboarding-credentials",
+    subject: "Welcome to Zivira Labs - your login and onboarding",
+    text:
+      `Hi ${toName ?? "there"},\n\n` +
+      `Welcome to Zivira Labs! Please open the ${appName} and log in with:\n\n` +
+      `Link: ${appUrl}\n` +
+      `Username: ${username}\n` +
+      `Temporary Password: ${tempPassword}\n\n` +
+      `On first login you will:\n` +
+      `1. Set your own password\n` +
+      `2. Fill your onboarding details (personal, address, education, bank, PF) and upload your documents\n\n` +
+      `You can start using the app after you submit the onboarding form.\n\n` +
+      `Zivira Labs HR`
+  });
+  return { ok: r.ok, error: r.ok ? undefined : r.error, to: toEmail };
+}
+
 // New request item 2 — "on the hr portal create a new text tab with the
 // name of personal email. once the hr saved and click the trigger
 // onboarding, then immediately the personal email must be send with the

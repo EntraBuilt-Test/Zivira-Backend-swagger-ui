@@ -27,7 +27,7 @@ import { audit } from "../utils/audit.js";
 import { nextDoctorCode } from "../utils/doctor-code.js";
 import { AuditLogModel } from "../models/audit-log.model.js";
 import { serializeDocument } from "../utils/serialize.js";
-import { notifyEmployeeEmail, notifyFieldRep, notifyOnboardingCredentials, notifyPersonalOnboardingLink } from "../utils/notify.js";
+import { notifyAppOnboarding, notifyEmployeeEmail, notifyFieldRep, notifyOnboardingCredentials, notifyPersonalOnboardingLink } from "../utils/notify.js";
 import { StockistModel } from "../models/stockist.model.js";
 import { SubdivisionModel } from "../models/subdivision.model.js";
 import { FieldForceModel } from "../models/fieldforce.model.js";
@@ -327,7 +327,11 @@ companyRouter.post(
     }
     const employee = await EmployeeModel.create({ ...body, tenantSlug });
     await audit("EMPLOYEE_CREATED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode });
-    res.status(201).json({ data: serializeDocument(employee) });
+    // Dec 2026 -- login + onboarding + welcome mail straight away (no Generate / Trigger step).
+    let onboarding: AppOnboardingResult;
+    try { onboarding = await startAppOnboarding(tenantSlug, employee.toObject()); }
+    catch (e) { onboarding = { skipped: `Onboarding could not be started: ${e instanceof Error ? e.message : String(e)}` }; }
+    res.status(201).json({ data: serializeDocument(employee), onboarding });
   })
 );
 
@@ -4576,6 +4580,35 @@ async function nextOnboardingId(tenantSlug: string): Promise<string> {
   return `ONB${year}${String(count + 1).padStart(5, "0")}`;
 }
 
+// Dec 2026 -- onboarding inside the employee's own app. BE / MR -> Field app, ABM and above -> Manager app.
+// Office staff (role OTHER) are not covered yet (HR decides later) -> skipped.
+const FIELD_APP_URL = process.env.FIELD_APP_URL || "https://zivira-labs-field-force.vercel.app/field/login";
+const MANAGER_APP_URL = process.env.MANAGER_APP_URL || "https://zivira-labs-manager.vercel.app/manager/login";
+const FIELD_APP_ROLES = new Set(["MR", "SR_MR"]);
+const MANAGER_APP_ROLES = new Set(["ABM", "RBM", "ZBM", "BH", "NBH"]);
+type AppOnboardingResult = {
+  skipped?: string; username?: string; tempPassword?: string; appName?: string; appUrl?: string; onboardingId?: string;
+  mail?: { ok: boolean; error?: string; to?: string };
+};
+async function startAppOnboarding(tenantSlug: string, employee: any): Promise<AppOnboardingResult> {
+  const role = String(employee.role || "").toUpperCase();
+  const isField = FIELD_APP_ROLES.has(role);
+  if (!isField && !MANAGER_APP_ROLES.has(role)) return { skipped: "Office staff / other designation - app onboarding not set up yet" };
+  const code = String(employee.employeeCode);
+  const username = code.toLowerCase();
+  // Field / Manager login (portal FIELD_FORCE) with the standard password, forced to change on first login.
+  await ensureEmployeeLoginAccount({ employeeCode: code, name: employee.name, role, tenantSlug });
+  await UserModel.updateOne({ username }, { $set: { mustChangePassword: true, active: true } });
+  let row = await OnboardingModel.findOne({ tenantSlug, employeeCode: code });
+  if (!row) row = await OnboardingModel.create({ tenantSlug, employeeCode: code, onboardingId: await nextOnboardingId(tenantSlug), status: "INITIATED" });
+  const appName = isField ? "Zivira Field app" : "Zivira Manager app";
+  const appUrl = isField ? FIELD_APP_URL : MANAGER_APP_URL;
+  const mail = await notifyAppOnboarding({ toEmail: employee.email, toName: employee.name, username, tempPassword: DEFAULT_EMPLOYEE_PASSWORD, appName, appUrl, tenantSlug });
+  if (mail.ok && ["NOT_STARTED", "INITIATED"].includes(String(row.status))) { row.status = "EMAIL_SENT"; await row.save(); }
+  await audit("ONBOARDING_APP_STARTED", "Onboarding", String(row._id), { tenantSlug, employeeCode: code, mailOk: mail.ok, mailError: mail.error || null });
+  return { username, tempPassword: DEFAULT_EMPLOYEE_PASSWORD, appName, appUrl, onboardingId: row.onboardingId, mail };
+}
+
 companyRouter.get(
   "/onboarding",
   asyncHandler(async (req, res) => {
@@ -4633,6 +4666,25 @@ companyRouter.post(
 
     const onboarding = await OnboardingModel.findOne({ tenantSlug, employeeCode: req.params.employeeCode });
     if (!onboarding) throw new HttpError(404, "Generate onboarding first");
+
+    // Dec 2026 -- Field / Manager staff: (re)send the app login + onboarding mail. The old code below created a
+    // separate HR-portal login with the SAME username, which broke the employee's Field app login.
+    const appRole = String((employee as any).role || "").toUpperCase();
+    if (FIELD_APP_ROLES.has(appRole) || MANAGER_APP_ROLES.has(appRole)) {
+      const r = await startAppOnboarding(tenantSlug, employee);
+      const fresh = await OnboardingModel.findOne({ tenantSlug, employeeCode: req.params.employeeCode });
+      res.json({
+        data: serializeDocument(fresh ?? onboarding),
+        credentials: { username: r.username, tempPassword: r.tempPassword },
+        emailSent: Boolean(r.mail?.ok),
+        mailError: r.mail?.ok ? null : r.mail?.error || "Mail not sent",
+        appName: r.appName, appUrl: r.appUrl,
+        note: r.mail?.ok
+          ? `Mail sent to ${r.mail.to}. The employee logs in to the ${r.appName} (${r.appUrl}).`
+          : `Mail NOT sent: ${r.mail?.error || "unknown error"}. Share these details with the employee directly. They log in to the ${r.appName} (${r.appUrl}).`
+      });
+      return;
+    }
 
     const tempPassword = Math.random().toString(36).slice(2, 10).toUpperCase();
     const passwordHash = await bcrypt.hash(tempPassword, 12);
@@ -4726,6 +4778,8 @@ companyRouter.patch(
     if (!doc) throw new HttpError(404, "Document not found");
     doc.status = "REJECTED";
     doc.rejectReason = reason;
+    // Dec 2026 -- a rejected document sends the onboarding back to the employee: the app blocks again until they re-upload and submit.
+    if (row.status === "SUBMITTED") { row.status = "IN_PROGRESS"; row.submittedAt = null; }
     await row.save();
     await audit("ONBOARDING_DOCUMENT_REJECTED", "Onboarding", String(row._id), { tenantSlug, employeeCode: req.params.employeeCode, document: req.params.docName, reason });
     const employee = await EmployeeModel.findOne({ tenantSlug, employeeCode: req.params.employeeCode }).lean();

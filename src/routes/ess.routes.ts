@@ -4,6 +4,7 @@ import { asyncHandler } from "../http/async-handler.js";
 import { requireAuth, requireEmployee } from "../http/auth.js";
 import { HttpError } from "../http/errors.js";
 import { EmployeeModel } from "../models/employee.model.js";
+import { UserModel } from "../models/user.model.js";
 import { OnboardingModel } from "../models/onboarding.model.js";
 import { AttendanceModel } from "../models/attendance.model.js";
 import { LeaveApplicationModel } from "../models/leave-application.model.js";
@@ -27,6 +28,32 @@ import { serializeDocument } from "../utils/serialize.js";
 export const essRouter = Router();
 
 essRouter.use(requireAuth, requireEmployee);
+
+// Dec 2026 -- first-login gate used by the Field and Manager apps. The app shows only
+// "Set password" and then the onboarding form until this says the employee is done.
+// needsOnboarding: onboarding was started by HR (new joiner) and is not submitted yet
+// (also true again when HR rejects a document after submission).
+const DONE_STATUSES = new Set(["SUBMITTED", "COMPLETED"]);
+essRouter.get(
+  "/gate",
+  asyncHandler(async (req, res) => {
+    const { tenantSlug, employeeCode, sub } = req.auth!;
+    const [user, row] = await Promise.all([
+      UserModel.findById(sub).select("mustChangePassword").lean() as any,
+      OnboardingModel.findOne({ tenantSlug, employeeCode }).select("status onboardingId documents.name documents.status documents.rejectReason").lean() as any
+    ]);
+    const rejected = (row?.documents ?? []).filter((d: any) => d.status === "REJECTED").map((d: any) => ({ name: d.name, reason: d.rejectReason || "" }));
+    res.json({
+      data: {
+        mustChangePassword: Boolean(user?.mustChangePassword),
+        onboardingStatus: row?.status ?? null,
+        onboardingId: row?.onboardingId ?? null,
+        needsOnboarding: Boolean(row) && !DONE_STATUSES.has(String(row.status)),
+        rejected
+      }
+    });
+  })
+);
 
 // ── Profile ─────────────────────────────────────────────────────────
 essRouter.get(
@@ -188,7 +215,8 @@ essRouter.post(
     // the employee can submit — otherwise a rejected file would silently
     // sail through since it's technically no longer "PENDING".
     const missingDocs = row.documents
-      .filter((d: any) => d.status === "PENDING" || d.status === "REJECTED")
+      // Experience Letter is optional (freshers); a REJECTED one must still be replaced.
+      .filter((d: any) => (d.status === "PENDING" && d.name !== "Experience Letter") || d.status === "REJECTED")
       .map((d: any) => d.name);
     if (missingDocs.length > 0) {
       throw new HttpError(400, `Please upload the following documents before submitting: ${missingDocs.join(", ")}`);

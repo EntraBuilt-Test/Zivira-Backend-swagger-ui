@@ -73,7 +73,10 @@ export function requireFieldForce(req: Request, _res: Response, next: NextFuncti
 // employeeCode; every /api/ess/* route filters by this, never by tenant
 // alone, so one employee can never see another's data.
 export function requireEmployee(req: Request, _res: Response, next: NextFunction) {
-  if (req.auth?.role !== "EMPLOYEE" || req.auth?.portal !== "EMPLOYEE" || !req.auth?.tenantSlug || !req.auth?.employeeCode) {
+  // Dec 2026: Field / Manager app logins (portal FIELD_FORCE) also use these routes -- onboarding happens
+  // inside their own app now. Still scoped to the caller's own employeeCode.
+  const portalOk = (req.auth?.portal === "EMPLOYEE" && req.auth?.role === "EMPLOYEE") || req.auth?.portal === "FIELD_FORCE";
+  if (!portalOk || !req.auth?.tenantSlug || !req.auth?.employeeCode) {
     return next(new HttpError(403, "Employee access required"));
   }
 
