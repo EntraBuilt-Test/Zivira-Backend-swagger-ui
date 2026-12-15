@@ -909,7 +909,7 @@ const hrCtc: Tool = {
       const out: Record<string, number> = {}; let any = false;
       for (const [h, k] of CTC_PARTS) {
         const raw = g(prefix + h);
-        if (raw === "") { out[k] = 0; continue; }
+        if (raw === "" || /^[-–—]+$/.test(raw)) { out[k] = 0; continue; }   // "-" in Excel = nothing
         if (/^#/.test(raw)) { errors.push({ field: prefix + h, reason: `has an Excel error (${raw}) - fix the number` }); continue; }
         const n = num(raw);
         if (n === null || Number.isNaN(n)) { errors.push({ field: prefix + h, reason: `"${raw}" is not a number` }); continue; }
