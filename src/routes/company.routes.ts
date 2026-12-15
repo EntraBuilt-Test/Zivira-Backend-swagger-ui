@@ -232,7 +232,7 @@ companyRouter.use(requireAuth, requireCompanyAdmin);
 companyRouter.use((req, _res, next) => { if (req.method !== "GET") clearCache(); next(); });
 // HR-only work (see hrOnly below): employee master writes, Change Password,
 // and the employee / leave / holiday bulk uploads. Admin can still view them.
-const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation"]);
+const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation", "hr-employee-master"]);
 companyRouter.use("/masters/employees", (req, res, next) => (req.method === "GET" ? next() : hrOnly(req, res, next)));
 // Change Password is allowed from both Admin and HR (30 Nov 2026).
 companyRouter.use("/upload-tools", (req, res, next) => {

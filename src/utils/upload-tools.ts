@@ -80,6 +80,12 @@ export function parseDate(v: unknown): { date: Date | null; bad?: boolean } {
     if (mt[3].length === 2) y = 2000 + y > new Date().getUTCFullYear() + 10 ? 1900 + y : 2000 + y;
   }
   else if ((mt = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) { y = +mt[1]; m = +mt[2]; d = +mt[3]; }
+  else if ((mt = s.match(/^(\d{1,2})[\s\-/.]+([A-Za-z]{3,9})[\s\-/.,]+(\d{4}|\d{2})$/))) {   // 15 FEB 1977, 15-Feb-77, 15 February 1977
+    const mi = MONTHS_SHORT.findIndex((x) => x.toLowerCase() === mt![2].slice(0, 3).toLowerCase());
+    if (mi < 0) return { date: null, bad: true };
+    d = +mt[1]; m = mi + 1; y = +mt[3];
+    if (mt[3].length === 2) y = 2000 + y > new Date().getUTCFullYear() + 10 ? 1900 + y : 2000 + y;
+  }
   else return { date: null, bad: true };
   const dt = new Date(Date.UTC(y, m - 1, d));
   if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return { date: null, bad: true };
@@ -771,7 +777,97 @@ function despatchTool(type: "SAMPLE" | "INPUT"): Tool {
   };
 }
 
-export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave];
+// ── HR Employee Master (HR portal, Dec 2026) ──────────────────────────────
+// Takes the HR "MASTER SHEET" Employee tab exactly as HR keeps it (title row,
+// blank first column and all). Key = Employee code. Updates every field that
+// has a value (blank cells never wipe existing data), keeps each employee's
+// current reporting manager unless a manager code is given, and gives new
+// employees a login (username = code, standard password).
+const EMPLOYMENT_STATUS: Record<string, string> = { confirmed: "CONFIRMED", confirm: "CONFIRMED", conformed: "CONFIRMED", probation: "PROBATION", trainee: "TRAINEE" };
+const STATE_FIX: Record<string, string> = { maharastra: "Maharashtra", maharashtra: "Maharashtra", orissa: "Odisha", pondicherry: "Puducherry", "tamilnadu": "Tamil Nadu", "andra pradesh": "Andhra Pradesh", "chattisgarh": "Chhattisgarh", "chhatisgarh": "Chhattisgarh" };
+const titleCase = (s: string) => s.toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase());
+const stateOf = (s: string) => { const k = nm(s); return k ? STATE_FIX[k] || STATE_FIX[k.replace(/ /g, "")] || titleCase(s.trim()) : ""; };
+const nameTokens = (s: unknown) => new Set(nm(s).split(" ").filter((t) => t.length >= 3));
+const samePerson = (a: unknown, b: unknown) => { const x = nameTokens(a), y = nameTokens(b); if (!x.size || !y.size) return true; for (const t of x) if (y.has(t)) return true; const ca = nm(a).replace(/ /g, ""), cb = nm(b).replace(/ /g, ""); return ca.includes(cb) || cb.includes(ca); };
+const hrEmployeeMaster: Tool = {
+  key: "hr-employee-master", title: "HR Employee Master Upload", group: "Upload",
+  headers: ["Employeecode", "EmployeeName", "Date of Birth", "emailid", "mobilecontactnumber", "division", "rolename", "joindate", "address1", "landmark", "location", "city", "State name", "country", "postalcode", "HQ /Territory", "Employee Status", "Reporting Manager Code", "Gender"],
+  required: ["Employeecode", "EmployeeName", "rolename", "HQ /Territory"],
+  dateHeaders: ["Date of Birth", "joindate"], templateSheet: "Employee",
+  aliases: A({ "Employee Code": "Employeecode", "Emp Code": "Employeecode", "Employee Name": "EmployeeName", "Name": "EmployeeName", "DOB": "Date of Birth", "Email": "emailid", "Email ID": "emailid", "Mobile": "mobilecontactnumber", "Mobile Number": "mobilecontactnumber", "Designation": "rolename", "Role": "rolename", "DOJ": "joindate", "Date of Joining": "joindate", "State": "State name", "Pincode": "postalcode", "HQ": "HQ /Territory", "Territory": "HQ /Territory", "Status": "Employee Status" }),
+  note: "Key = Employee code. Blank cells keep the existing value. Reporting manager is kept unless 'Reporting Manager Code' (or the L1 column) holds a real employee code. 'Employee Status' = Confirmed / Probation / Trainee.",
+  async load(tenant) {
+    const ctx: any = await loadEmployees(tenant);
+    const divs = (await EmployeeModel.distinct("division", { tenantSlug: tenant })) as string[];
+    ctx.divisionByKey = new Map(divs.filter(Boolean).map((d) => [nm(d), d]));
+    return ctx;
+  },
+  check(g, ctx) {
+    const errors: Er[] = []; const warnings: string[] = [];
+    const code = reqd(g, "Employeecode", errors).replace(/\s+/g, "").toUpperCase();
+    const name = reqd(g, "EmployeeName", errors).replace(/\s+/g, " ").trim();
+    const desig = reqd(g, "rolename", errors).replace(/\s+/g, " ").trim();
+    const hq = reqd(g, "HQ /Territory", errors).replace(/\s+/g, " ").trim();
+    const dob = dateField(g, "Date of Birth", errors, false);
+    const doj = dateField(g, "joindate", errors, false);
+    let mail = g("emailid").trim();
+    if (mail && !isEmail(mail)) { warnings.push(`email "${mail}" is not valid - not saved`); mail = ""; }
+    const mob = g("mobilecontactnumber").replace(/\.0+$/, "").replace(/\s+/g, "");
+    if (mob && !isPhone(mob)) errors.push({ field: "mobilecontactnumber", reason: `"${mob}" is not a valid mobile number` });
+    // the L1 column in HR's sheet holds Confirmed / Probation / Trainee; a real employee code there is used as the manager
+    const l1 = g("L1 Reporting manager employeecode").trim();
+    const statusRaw = g("Employee Status").trim() || (EMPLOYMENT_STATUS[lc(l1)] ? l1 : "");
+    const employmentStatus = statusRaw ? EMPLOYMENT_STATUS[lc(statusRaw)] : undefined;
+    if (statusRaw && !employmentStatus) warnings.push(`Employee Status "${statusRaw}" not recognised (use Confirmed / Probation / Trainee) - not saved`);
+    const mgrCodeRaw = g("Reporting Manager Code").trim() || (l1 && !EMPLOYMENT_STATUS[lc(l1)] ? l1 : "");
+    let mgrCode: string | null = null;
+    if (mgrCodeRaw) {
+      const hit = ctx.byCode.get(codeKey(mgrCodeRaw));
+      if (!hit) errors.push({ field: "Reporting Manager Code", reason: `manager code "${mgrCodeRaw}" not found` });
+      else if (codeKey(hit.employeeCode) === codeKey(code)) errors.push({ field: "Reporting Manager Code", reason: "an employee cannot report to themselves" });
+      else mgrCode = hit.employeeCode;
+    }
+    const existing = code ? ctx.byCode.get(codeKey(code)) : null;
+    if (existing && name && !samePerson(existing.name, name)) errors.push({ field: "Employeecode", reason: `code ${code} already belongs to "${existing.name}" in the system - check the code` });
+    const divRaw = g("division").trim();
+    const division = divRaw ? ctx.divisionByKey.get(nm(divRaw)) || titleCase(divRaw) : "";
+    let role = desig ? roleFromDesignation(desig) : "OTHER";
+    if (role === "OTHER" && existing?.role && existing.role !== "OTHER") role = existing.role;   // keep a known manager/rep role
+    const gender = g("Gender").trim();
+    return {
+      errors, warnings, key: codeKey(code),
+      value: {
+        code, name, desig, hq, dob, doj, mail, mob, division, role, employmentStatus, mgrCode, existing: !!existing,
+        gender: gender ? titleCase(gender) : "",
+        address1: g("address1").replace(/\s*\n\s*/g, ", ").replace(/\s*,(\s*,)+/g, ",").replace(/,\s*$/, "").trim(), landmark: g("landmark").trim(), location: g("location").trim(),
+        city: g("city").trim(), state: stateOf(g("State name")), country: g("country").trim() ? titleCase(g("country").trim()) : "",
+        postalCode: g("postalcode").replace(/\.0+$/, "").trim()
+      }
+    };
+  },
+  async apply(tenant, items) {
+    const warnings: { row: number; reason: string }[] = [];
+    let loginsCreated = 0;
+    const res = await catching(items, async (v) => {
+      const set: Record<string, unknown> = { name: v.name, designation: v.desig, territory: v.hq, role: v.role };
+      const put = (k: string, val: unknown) => { if (val !== "" && val !== null && val !== undefined) set[k] = val; };
+      put("dob", v.dob); put("joinDate", v.doj); put("email", v.mail ? v.mail.toLowerCase() : ""); put("phone", v.mob); put("division", v.division);
+      put("employmentStatus", v.employmentStatus); put("reportingManager", v.mgrCode); put("gender", v.gender);
+      put("address1", v.address1); put("landmark", v.landmark); put("location", v.location); put("city", v.city); put("state", v.state);
+      put("country", v.country); put("postalCode", v.postalCode);
+      const r = await upsert(EmployeeModel, { tenantSlug: tenant, employeeCode: v.code }, set, () => ({ status: "ACTIVE", division: v.division || "General" }));
+      if (!(await UserModel.exists({ username: String(v.code).toLowerCase() }))) {
+        await ensureEmployeeLoginAccount({ employeeCode: v.code, name: v.name, role: v.role, tenantSlug: tenant });
+        loginsCreated++;
+      }
+      return r;
+    });
+    if (loginsCreated) warnings.push({ row: 0, reason: `${loginsCreated} new login account(s) created (username = employee code, standard password)` });
+    return { ...res, warnings };
+  }
+};
+
+export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster];
 export const getTool = (key: string) => TOOLS.find((t) => t.key === key);
 
 // ── file parsing (server) ─────────────────────────────────────────────────
