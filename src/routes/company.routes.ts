@@ -4583,7 +4583,7 @@ async function nextOnboardingId(tenantSlug: string): Promise<string> {
 // Dec 2026 -- onboarding inside the employee's own app. BE / MR -> Field app, ABM and above -> Manager app.
 // Office staff (role OTHER) are not covered yet (HR decides later) -> skipped.
 const FIELD_APP_URL = process.env.FIELD_APP_URL || "https://zivira-labs-field-force.vercel.app/field/login";
-const MANAGER_APP_URL = process.env.MANAGER_APP_URL || "https://zivira-labs-manager.vercel.app/manager/login";
+const MANAGER_APP_URL = process.env.MANAGER_APP_URL || "https://zivira-labs-manager-portal.vercel.app/manager/login";
 const FIELD_APP_ROLES = new Set(["MR", "SR_MR"]);
 const MANAGER_APP_ROLES = new Set(["ABM", "RBM", "ZBM", "BH", "NBH"]);
 type AppOnboardingResult = {

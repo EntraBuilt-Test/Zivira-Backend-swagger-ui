@@ -63,6 +63,25 @@ async function deliverEmail(params: { to: string; toName?: string | null; subjec
   let lastError = "";
   const fromName = process.env.EMAIL_FROM_NAME ?? "Zivira Labs";
 
+  // Dec 2026 -- Brevo (HTTPS API): free forever (300 mails/day), only needs a verified sender email. Tried first.
+  const brevoKey = process.env.BREVO_API_KEY;
+  const brevoFrom = process.env.BREVO_FROM_EMAIL;
+  if (brevoKey && brevoFrom) {
+    try {
+      const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: { "api-key": brevoKey, "Content-Type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ sender: { email: brevoFrom, name: fromName }, to: [{ email: to, ...(toName ? { name: toName } : {}) }], subject, textContent: text })
+      });
+      if (response.ok) return { ok: true, channel: "brevo" };
+      lastError = `Brevo ${response.status}: ${(await response.text()).slice(0, 300)}`;
+      console.error("[Notify] Brevo email failed:", lastError);
+    } catch (err) {
+      lastError = `Brevo: ${err instanceof Error ? err.message : String(err)}`;
+      console.error("[Notify] Brevo email error:", err);
+    }
+  }
+
   const sendGridKey = process.env.SENDGRID_API_KEY;
   const sendGridFrom = process.env.SENDGRID_FROM_EMAIL;
   if (sendGridKey && sendGridFrom) {
@@ -123,7 +142,7 @@ async function deliverEmail(params: { to: string; toName?: string | null; subjec
   }
 
   console.log(`[Notify] (email skipped — no SENDGRID_API_KEY/SENDGRID_FROM_EMAIL, GMAIL_USER/GMAIL_APP_PASSWORD, or RESEND_API_KEY configured) → ${toName ?? ""} <${to}>: ${subject} — ${text}`);
-  return { ok: false, error: lastError || "No e-mail provider configured" };
+  return { ok: false, error: lastError || "No e-mail service is set up on the server (add BREVO_API_KEY + BREVO_FROM_EMAIL on Render)" };
 }
 
 // Every notify* helper goes through here: deliver, then record the outcome in MailLog (never throws).
