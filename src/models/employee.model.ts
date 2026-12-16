@@ -47,6 +47,9 @@ const employeeSchema = new Schema(
     // deactivatedAt = when the ID was switched off (set automatically on the
     // ACTIVE -> INACTIVE transition). sfCode = legacy "Saneforce code".
     leftDate: { type: Date, default: null },
+    // Dec 2026 -- "Replace with new joiner": the new person who took this (inactive) employee's position, and the reverse link.
+    replacedByCode: { type: String, trim: true, default: null },
+    replacesEmployeeCode: { type: String, trim: true, default: null },
     deactivatedAt: { type: Date, default: null },
     sfCode: { type: String, trim: true, default: null },
     // Round 60 -- manager stubs auto-created by the Salesforce upload for a manager NAME that has no employee record.

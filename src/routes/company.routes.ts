@@ -325,13 +325,46 @@ companyRouter.post(
       if (rm.error) throw new HttpError(400, rm.error);
       body.reportingManager = rm.code ?? undefined;
     }
-    const employee = await EmployeeModel.create({ ...body, tenantSlug });
+    // Dec 2026 -- "Replace with new joiner": the new person takes an INACTIVE employee's position.
+    const replacesCode = typeof req.body?.replacesEmployeeCode === "string" ? req.body.replacesEmployeeCode.trim() : "";
+    let replaced: any = null;
+    if (replacesCode) {
+      replaced = await EmployeeModel.findOne({ tenantSlug, employeeCode: replacesCode }).lean();
+      if (!replaced) throw new HttpError(404, `Employee ${replacesCode} (the person being replaced) was not found`);
+      if (replaced.status !== "INACTIVE") throw new HttpError(400, `${replaced.name} (${replacesCode}) is still active. Mark them resigned first.`);
+      if (replaced.replacedByCode) throw new HttpError(400, `${replaced.name} (${replacesCode}) was already replaced by ${replaced.replacedByCode}.`);
+    }
+    const employee = await EmployeeModel.create({ ...body, tenantSlug, ...(replaced ? { replacesEmployeeCode: replaced.employeeCode } : {}) });
     await audit("EMPLOYEE_CREATED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode });
+    let replacement: Record<string, unknown> | null = null;
+    if (replaced) {
+      const oldCode = String(replaced.employeeCode); const newCode = String(employee.employeeCode);
+      // the old person's history (DCR, attendance, salary, documents) stays under the old code; only the POSITION moves:
+      const team = await EmployeeModel.updateMany({ tenantSlug, reportingManager: oldCode, status: "ACTIVE" }, { $set: { reportingManager: newCode } });
+      const vac = await OrgVacancyModel.updateMany({ tenantSlug, managerCode: oldCode }, { $set: { managerCode: newCode } });
+      const chem = await DealerModel.updateMany({ tenantSlug, employeeCode: oldCode }, { $set: { employeeCode: newCode, employeeName: employee.name } });
+      // SFC (fare chart routes) are copied so the old person's expense history keeps its own rows
+      let sfcCopied = 0;
+      if (!(await SfcModel.exists({ tenantSlug, employeeCode: newCode }))) {
+        const rows = (await SfcModel.find({ tenantSlug, employeeCode: oldCode, status: "ACTIVE" }).lean()) as any[];
+        if (rows.length) {
+          await SfcModel.insertMany(rows.map(({ _id, sourceSNo, createdAt, updatedAt, __v, ...r }: any) => ({ ...r, employeeCode: newCode, employeeName: employee.name })));
+          sfcCopied = rows.length;
+        }
+      }
+      await EmployeeModel.updateOne({ tenantSlug, employeeCode: oldCode }, { $set: { replacedByCode: newCode } });
+      replacement = {
+        replacedCode: oldCode, replacedName: replaced.name,
+        teamMoved: (team as any).modifiedCount ?? 0, vacanciesMoved: (vac as any).modifiedCount ?? 0,
+        chemistsMoved: (chem as any).modifiedCount ?? 0, sfcCopied
+      };
+      await audit("EMPLOYEE_REPLACED", "Employee", String(employee._id), { tenantSlug, employeeCode: newCode, ...replacement });
+    }
     // Dec 2026 -- login + onboarding + welcome mail straight away (no Generate / Trigger step).
     let onboarding: AppOnboardingResult;
     try { onboarding = await startAppOnboarding(tenantSlug, employee.toObject()); }
     catch (e) { onboarding = { skipped: `Onboarding could not be started: ${e instanceof Error ? e.message : String(e)}` }; }
-    res.status(201).json({ data: serializeDocument(employee), onboarding });
+    res.status(201).json({ data: serializeDocument(employee), onboarding, replacement });
   })
 );
 
