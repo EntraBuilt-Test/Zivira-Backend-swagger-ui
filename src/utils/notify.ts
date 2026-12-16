@@ -36,7 +36,7 @@ import { EmployeeModel } from "../models/employee.model.js";
 // New request item 2 — the HR portal's public login URL, sent in the
 // personal-email onboarding link below. Overridable via env so a staging
 // deploy can point at its own URL without a code change.
-const ZIVIRA_HR_PORTAL_URL = process.env.ZIVIRA_HR_PORTAL_URL || "https://zivira-hr.vercel.app/";
+const ZIVIRA_HR_PORTAL_URL = process.env.ZIVIRA_HR_PORTAL_URL || "https://zivira-updated-hr.vercel.app/";
 
 let gmailTransporter: ReturnType<typeof nodemailer.createTransport> | null = null;
 function getGmailTransporter() {

@@ -49,6 +49,9 @@ const employeeSchema = new Schema(
     leftDate: { type: Date, default: null },
     // Dec 2026 -- "Replace with new joiner": the new person who took this (inactive) employee's position, and the reverse link.
     replacedByCode: { type: String, trim: true, default: null },
+    // Dec 2026 -- office staff / senior managers who use NO app: their login is the HR portal's
+    // "Employee Login" (portal EMPLOYEE) - only to see onboarding details and payslips.
+    officeStaff: { type: Boolean },
     replacesEmployeeCode: { type: String, trim: true, default: null },
     deactivatedAt: { type: Date, default: null },
     sfCode: { type: String, trim: true, default: null },

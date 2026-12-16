@@ -20,6 +20,10 @@ authRouter.post("/login", asyncHandler(async (req, res) => {
   const user = await UserModel.findOne({ username: body.username, portal: body.portal, active: true });
 
   if (!user) {
+    // Dec 2026 -- the HR portal Employee Login is only for office staff; field / manager staff use their app.
+    if (body.portal === "EMPLOYEE" && (await UserModel.exists({ username: body.username, portal: "FIELD_FORCE", active: true }))) {
+      throw new HttpError(401, "Employee Login is only for office staff. Please log in to your Field / Manager app.");
+    }
     throw new HttpError(401, "Invalid credentials");
   }
 

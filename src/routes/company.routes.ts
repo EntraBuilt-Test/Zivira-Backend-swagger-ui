@@ -96,7 +96,7 @@ import { ArrearModel } from "../models/arrear.model.js";
 import { StatutoryRuleModel } from "../models/statutory-rule.model.js";
 import { CompOffModel } from "../models/comp-off.model.js";
 import { UserModel } from "../models/user.model.js";
-import { ensureEmployeeLoginAccount, DEFAULT_EMPLOYEE_PASSWORD } from "../utils/credentials.js";
+import { ensureEmployeeLoginAccount, setOfficeStaffLogin, DEFAULT_EMPLOYEE_PASSWORD } from "../utils/credentials.js";
 import bcrypt from "bcryptjs";
 import { computeRepAnalysisRows, computeManagerJointWorkRows } from "../utils/rep-manager-analysis.js";
 import { DoctorVisitExceptionModel } from "../models/doctor-visit-exception.model.js";
@@ -335,7 +335,8 @@ companyRouter.post(
       if (replaced.status !== "INACTIVE") throw new HttpError(400, `${replaced.name} (${replacesCode}) is still active. Mark them resigned first.`);
       if (replaced.replacedByCode) throw new HttpError(400, `${replaced.name} (${replacesCode}) was already replaced by ${replaced.replacedByCode}.`);
     }
-    const employee = await EmployeeModel.create({ ...body, tenantSlug, ...(replaced ? { replacesEmployeeCode: replaced.employeeCode } : {}) });
+    const officeStaff = req.body?.officeStaff === true;
+    const employee = await EmployeeModel.create({ ...body, tenantSlug, ...(officeStaff ? { officeStaff: true } : {}), ...(replaced ? { replacesEmployeeCode: replaced.employeeCode } : {}) });
     await audit("EMPLOYEE_CREATED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode });
     let replacement: Record<string, unknown> | null = null;
     if (replaced) {
@@ -415,6 +416,32 @@ companyRouter.patch(
     if (!employee) throw new HttpError(404, "Employee not found");
     await audit("EMPLOYEE_UPDATED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode });
     res.json({ data: serializeDocument(employee), relinked });
+  })
+);
+
+// Dec 2026 -- office staff on / off: on = login becomes the HR portal "Employee Login" (onboarding + payslips),
+// off = normal Field / Manager app login again. Optional welcome mail with the HR portal link.
+companyRouter.post(
+  "/employees/:employeeCode/office-staff",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({ enabled: z.boolean(), sendMail: z.boolean().optional() }).parse(req.body);
+    const code = String(req.params.employeeCode).trim();
+    const employee = await EmployeeModel.findOneAndUpdate(
+      { tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] } },
+      { $set: { officeStaff: body.enabled } },
+      { new: true }
+    ).lean() as any;
+    if (!employee) throw new HttpError(404, "Employee not found");
+    const who = { employeeCode: String(employee.employeeCode), name: employee.name, role: String(employee.role || ""), tenantSlug };
+    if (employee.status === "ACTIVE") await setOfficeStaffLogin(who, body.enabled);
+    let mail: { ok: boolean; error?: string; to?: string } | null = null;
+    if (body.enabled && body.sendMail && employee.status === "ACTIVE") {
+      mail = await notifyAppOnboarding({ toEmail: employee.email, toName: employee.name, username: who.employeeCode.toLowerCase(), tempPassword: DEFAULT_EMPLOYEE_PASSWORD, appName: "Zivira HR portal (Employee Login tab)", appUrl: HR_PORTAL_URL, tenantSlug });
+    }
+    await audit(body.enabled ? "OFFICE_STAFF_ON" : "OFFICE_STAFF_OFF", "Employee", String(employee._id), { tenantSlug, employeeCode: who.employeeCode, mailOk: mail?.ok ?? null });
+    res.json({ data: { employeeCode: who.employeeCode, officeStaff: body.enabled, username: who.employeeCode.toLowerCase(), password: DEFAULT_EMPLOYEE_PASSWORD, app: body.enabled ? "HR portal - Employee Login" : "Field / Manager app", appUrl: body.enabled ? HR_PORTAL_URL : null, mail } });
   })
 );
 
@@ -4711,19 +4738,26 @@ type AppOnboardingResult = {
   skipped?: string; username?: string; tempPassword?: string; appName?: string; appUrl?: string; onboardingId?: string;
   mail?: { ok: boolean; error?: string; to?: string };
 };
+const HR_PORTAL_URL = process.env.ZIVIRA_HR_PORTAL_URL || "https://zivira-updated-hr.vercel.app/";
 async function startAppOnboarding(tenantSlug: string, employee: any): Promise<AppOnboardingResult> {
   const role = String(employee.role || "").toUpperCase();
-  const isField = FIELD_APP_ROLES.has(role);
-  if (!isField && !MANAGER_APP_ROLES.has(role)) return { skipped: "Office staff / other designation - app onboarding not set up yet" };
+  const isOffice = Boolean(employee.officeStaff);
+  const isField = !isOffice && FIELD_APP_ROLES.has(role);
+  if (!isOffice && !isField && !MANAGER_APP_ROLES.has(role)) return { skipped: "Not office staff and not a Field / Manager designation - no login mail" };
   const code = String(employee.employeeCode);
   const username = code.toLowerCase();
-  // Field / Manager login (portal FIELD_FORCE) with the standard password, forced to change on first login.
-  await ensureEmployeeLoginAccount({ employeeCode: code, name: employee.name, role, tenantSlug });
-  await UserModel.updateOne({ username }, { $set: { mustChangePassword: true, active: true } });
+  if (isOffice) {
+    // Office staff: HR portal "Employee Login" (onboarding + payslips), standard password, set own at first login.
+    await setOfficeStaffLogin({ employeeCode: code, name: employee.name, role, tenantSlug }, true);
+  } else {
+    // Field / Manager login (portal FIELD_FORCE) with the standard password, forced to change on first login.
+    await ensureEmployeeLoginAccount({ employeeCode: code, name: employee.name, role, tenantSlug });
+    await UserModel.updateOne({ username }, { $set: { mustChangePassword: true, active: true } });
+  }
   let row = await OnboardingModel.findOne({ tenantSlug, employeeCode: code });
   if (!row) row = await OnboardingModel.create({ tenantSlug, employeeCode: code, onboardingId: await nextOnboardingId(tenantSlug), status: "INITIATED" });
-  const appName = isField ? "Zivira Field app" : "Zivira Manager app";
-  const appUrl = isField ? FIELD_APP_URL : MANAGER_APP_URL;
+  const appName = isOffice ? "Zivira HR portal (Employee Login tab)" : isField ? "Zivira Field app" : "Zivira Manager app";
+  const appUrl = isOffice ? HR_PORTAL_URL : isField ? FIELD_APP_URL : MANAGER_APP_URL;
   const mail = await notifyAppOnboarding({ toEmail: employee.email, toName: employee.name, username, tempPassword: DEFAULT_EMPLOYEE_PASSWORD, appName, appUrl, tenantSlug });
   if (mail.ok && ["NOT_STARTED", "INITIATED"].includes(String(row.status))) { row.status = "EMAIL_SENT"; await row.save(); }
   await audit("ONBOARDING_APP_STARTED", "Onboarding", String(row._id), { tenantSlug, employeeCode: code, mailOk: mail.ok, mailError: mail.error || null });
@@ -4791,7 +4825,7 @@ companyRouter.post(
     // Dec 2026 -- Field / Manager staff: (re)send the app login + onboarding mail. The old code below created a
     // separate HR-portal login with the SAME username, which broke the employee's Field app login.
     const appRole = String((employee as any).role || "").toUpperCase();
-    if (FIELD_APP_ROLES.has(appRole) || MANAGER_APP_ROLES.has(appRole)) {
+    if ((employee as any).officeStaff || FIELD_APP_ROLES.has(appRole) || MANAGER_APP_ROLES.has(appRole)) {
       const r = await startAppOnboarding(tenantSlug, employee);
       const fresh = await OnboardingModel.findOne({ tenantSlug, employeeCode: req.params.employeeCode });
       res.json({

@@ -23,7 +23,7 @@ import { startDcrLockJob } from "./jobs/dcr-lock.job.js";
 import { runRound41Upgrade } from "./migrations/round41-upgrade.js";
 import { runDataCorrections } from "./seed/fix-data-corrections.js";
 import { repairReportingManagers } from "./utils/reporting-manager.js";
-import { migrateLegacyDefaultPasswords, DEFAULT_EMPLOYEE_PASSWORD } from "./utils/credentials.js";
+import { migrateLegacyDefaultPasswords, migrateOfficeStaff, DEFAULT_EMPLOYEE_PASSWORD } from "./utils/credentials.js";
 
 const app = express();
 
@@ -111,6 +111,12 @@ function startBackground() {
       .then((n) => console.log(`Standard password update: ${n} login(s) now use "${DEFAULT_EMPLOYEE_PASSWORD}"`))
       .catch((err) => console.error("Standard password update failed (server is serving):", err));
   }, 15000);
+  // Office staff list (16 Dec 2026) -> HR portal Employee Login. One time per employee.
+  setTimeout(() => {
+    migrateOfficeStaff()
+      .then((n) => console.log(`Office staff: ${n} employee(s) set to HR portal Employee Login`))
+      .catch((err) => console.error("Office staff setup failed (server is serving):", err));
+  }, 20000);
   startDcrLockJob();
   startAutoApproveJob();
   startManagerDigestJob();

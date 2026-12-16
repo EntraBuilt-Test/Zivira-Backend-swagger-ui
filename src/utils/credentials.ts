@@ -1,5 +1,6 @@
 import bcrypt from "bcryptjs";
 import { UserModel } from "../models/user.model.js";
+import { EmployeeModel } from "../models/employee.model.js";
 
 // Standing login-credential convention for every employee's Field/Manager
 // portal account, per direct instruction: Username = the employee's own
@@ -45,6 +46,9 @@ export async function ensureEmployeeLoginAccount(employee: {
   role: string;
   tenantSlug: string;
 }) {
+  // Office staff log in through the HR portal Employee Login, never the Field / Manager app.
+  const flag = (await EmployeeModel.findOne({ tenantSlug: employee.tenantSlug, employeeCode: employee.employeeCode }).select("officeStaff").lean()) as any;
+  if (flag?.officeStaff) { await setOfficeStaffLogin(employee, true, { forceChange: false }); return; }
   const passwordHash = await defaultPasswordHash();
   await UserModel.updateOne(
     { username: employee.employeeCode.toLowerCase() },
@@ -128,4 +132,51 @@ export async function migrateLegacyDefaultPasswords(): Promise<number> {
   const newHash = await defaultPasswordHash();
   const r = await UserModel.updateMany({ _id: { $in: ids } }, { $set: { passwordHash: newHash } });
   return r.modifiedCount ?? ids.length;
+}
+
+
+// Dec 2026 -- office staff login (HR portal "Employee Login", portal EMPLOYEE). Same username (the code) and the
+// standard password; on enable they must set their own password at first login. Disabling turns the account
+// back into a normal Field / Manager login (call after clearing the officeStaff flag).
+export async function setOfficeStaffLogin(
+  employee: { employeeCode: string; name: string; role: string; tenantSlug: string },
+  enabled: boolean,
+  opts: { forceChange?: boolean } = {}
+) {
+  if (!enabled) { await ensureEmployeeLoginAccount(employee); return; }
+  const username = employee.employeeCode.toLowerCase();
+  const passwordHash = await defaultPasswordHash();
+  await UserModel.updateOne(
+    { username },
+    {
+      $set: {
+        username, employeeCode: employee.employeeCode, passwordHash, displayName: employee.name,
+        role: "EMPLOYEE", portal: "EMPLOYEE", tenantSlug: employee.tenantSlug, active: true,
+        ...(opts.forceChange === false ? {} : { mustChangePassword: true })
+      }
+    },
+    { upsert: true }
+  );
+}
+
+// One-time: the office staff list HR gave on 16 Dec 2026 (code + first word of the name as a safety check).
+// Only employees never set before (officeStaff missing) are touched, so HR's later on/off choices stay.
+const OFFICE_STAFF_16_DEC: [string, string][] = [
+  ["E0001", "PT"], ["E0036", "CATHERINE"], ["E0003", "PRASHANTH"], ["E0107", "JENITHA"], ["E0291", "KRINALI"],
+  ["E0285", "ASHWINI"], ["E0284", "TANVI"], ["E0374", "VARSHA"], ["E0273", "PANDIYA"], ["E0352", "BALAIAH"],
+  ["E0131", "LAVANYA"], ["E0080", "RAJESH"], ["E0149", "SATHISH"], ["E0432", "VIMAL"], ["E0433", "AJAY"], ["E0415", "ANUSH"],
+  ["E0002", "ADITI"], ["E0181", "DILIP"], ["E0076", "SUSHANT"], ["E0150", "JIGNA"], ["E0172", "ANKESH"], ["E0019", "SANKARA"]
+];
+export async function migrateOfficeStaff(): Promise<number> {
+  let n = 0;
+  for (const [code, first] of OFFICE_STAFF_16_DEC) {
+    const emps = (await EmployeeModel.find({ employeeCode: code, officeStaff: { $exists: false } }).lean()) as any[];
+    for (const e of emps) {
+      if (!String(e.name || "").trim().toUpperCase().startsWith(first)) continue;
+      await EmployeeModel.updateOne({ _id: e._id }, { $set: { officeStaff: true } });
+      if (e.status === "ACTIVE") await setOfficeStaffLogin({ employeeCode: e.employeeCode, name: e.name, role: e.role, tenantSlug: e.tenantSlug }, true);
+      n++;
+    }
+  }
+  return n;
 }
