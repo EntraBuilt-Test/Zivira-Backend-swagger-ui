@@ -16,6 +16,7 @@ import { dashboardsRouter } from "./dashboard.routes.js";
 import { quizRouter } from "./quiz.routes.js";
 import { MASTERS } from "../masters/registry.js";
 import { getMasterModel } from "../models/master-record.model.js";
+import { withLeaveBalances } from "../utils/leave-balance.js";
 import { HttpError } from "../http/errors.js";
 import { AttendanceModel } from "../models/attendance.model.js";
 import { DcrModel } from "../models/dcr.model.js";
@@ -414,6 +415,60 @@ companyRouter.patch(
     if (!employee) throw new HttpError(404, "Employee not found");
     await audit("EMPLOYEE_UPDATED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode });
     res.json({ data: serializeDocument(employee), relinked });
+  })
+);
+
+// Dec 2026 -- Exit / employee summary for HR: last salary + bonus + LTA, leave balance, loans (deductions), PF / ESI.
+companyRouter.get(
+  "/employees/:employeeCode/exit-summary",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.employeeCode).trim();
+    const codes = [code, code.toUpperCase(), code.toLowerCase()];
+    const employee = await EmployeeModel.findOne({ tenantSlug, employeeCode: { $in: codes } }).lean() as any;
+    if (!employee) throw new HttpError(404, "Employee not found");
+    const ec = String(employee.employeeCode);
+    const [runs, ctcRows, loans, onboarding] = await Promise.all([
+      PayrollRunModel.find({ tenantSlug, employeeCode: ec }).sort({ month: -1 }).lean() as Promise<any[]>,
+      EmployeeCtcModel.find({ tenantSlug, employeeCode: { $in: codes } }).lean() as Promise<any[]>,
+      LoanModel.find({ tenantSlug, employeeCode: ec }).sort({ createdAt: -1 }).lean() as Promise<any[]>,
+      OnboardingModel.findOne({ tenantSlug, employeeCode: ec }).select("statutory").lean() as Promise<any>
+    ]);
+    const ctc = ctcRows.find((r) => r.version === "CURRENT") ?? ctcRows[0] ?? null;
+    const last = runs[0] ?? null;
+    // leave balance: Leave Entitlement - Entry rows (matched by name, latest year) minus approved leave
+    const ent = (await getMasterModel("leaveEntitlementEntry").find({ tenantSlug }).sort({ year: -1 }).lean()) as any[];
+    const mine = ent.filter((r) => typeof r.fieldForceName === "string" && r.fieldForceName.trim().toLowerCase() === String(employee.name).trim().toLowerCase());
+    const withBal = mine.length ? await withLeaveBalances(tenantSlug, [mine[0]], () => ec) : [];
+    const lb: any = withBal[0] ?? null;
+    const sum = (k: string) => runs.reduce((t, r) => t + (Number(r[k]) || 0), 0);
+    res.json({
+      data: {
+        employeeCode: ec, name: employee.name, territory: employee.territory, joinDate: employee.joinDate ?? null,
+        leftDate: employee.leftDate ?? employee.deactivatedAt ?? null, status: employee.status,
+        payroll: {
+          lastMonth: last ? { month: last.month, gross: (Number(last.grossEarnings) || 0) + (Number(last.arrears) || 0) + (Number(last.incentive) || 0) + (Number(last.otAmount) || 0), netPay: Number(last.netPay) || 0, incentive: Number(last.incentive) || 0, status: last.status, workingDays: last.workingDays, lwpDays: last.lwpDays } : null,
+          bonusMonthly: ctc ? Number(ctc.bonus) || 0 : null, bonusAnnual: ctc ? Number(ctc.bonusAnnual) || 0 : null,
+          ltaMonthly: ctc ? Number(ctc.lta) || 0 : null, ltaAnnual: ctc ? Number(ctc.ltaAnnual) || 0 : null,
+          grossMonthly: ctc ? Number(ctc.grossMonthly) || 0 : null
+        },
+        leave: lb ? {
+          year: lb.year ?? null,
+          rows: [["CL", "Casual Leave"], ["PL", "Privilege Leave"], ["SL", "Sick Leave"]].map(([k, label]) => ({ type: k, label, quota: Number(lb[k.toLowerCase()] ?? 0) || 0, taken: Number(lb[`taken${k}`] ?? 0) || 0, balance: Number(lb[`balance${k}`] ?? 0) || 0 }))
+        } : null,
+        deductions: {
+          loans: loans.map((l) => ({ id: String(l._id), reason: l.reason ?? null, principal: Number(l.principal) || 0, emiAmount: Number(l.emiAmount) || 0, remainingBalance: Number(l.remainingBalance) || 0, startMonth: l.startMonth, status: l.status })),
+          outstanding: loans.filter((l) => l.status === "ACTIVE").reduce((t, l) => t + (Number(l.remainingBalance) || 0), 0)
+        },
+        pfEsi: {
+          uan: onboarding?.statutory?.pfUan ?? null, esiNumber: onboarding?.statutory?.esiNumber ?? null,
+          months: runs.length,
+          pfEmployee: sum("pfEmployee"), pfEmployer: sum("pfEmployer"), esiEmployee: sum("esiEmployee"), esiEmployer: sum("esiEmployer"),
+          lastMonth: last ? { month: last.month, pfEmployee: Number(last.pfEmployee) || 0, pfEmployer: Number(last.pfEmployer) || 0, esiEmployee: Number(last.esiEmployee) || 0, esiEmployer: Number(last.esiEmployer) || 0 } : null,
+          ctcPfAnnual: ctc ? Number(ctc.pf) || 0 : null
+        }
+      }
+    });
   })
 );
 
