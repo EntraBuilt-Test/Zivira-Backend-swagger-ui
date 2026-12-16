@@ -442,6 +442,33 @@ companyRouter.get(
     const withBal = mine.length ? await withLeaveBalances(tenantSlug, [mine[0]], () => ec) : [];
     const lb: any = withBal[0] ?? null;
     const sum = (k: string) => runs.reduce((t, r) => t + (Number(r[k]) || 0), 0);
+    // Pending salary: payroll runs not yet paid (DRAFT / HR_APPROVED), plus months up to the end date with no payroll run
+    // yet (estimated from CTC gross monthly; the last month is pro-rated to the end date).
+    const unpaid = runs.filter((r) => r.status !== "LOCKED").map((r) => ({ month: r.month, amount: Number(r.netPay) || 0, status: r.status, estimated: false }));
+    const endIso = (employee.leftDate ?? employee.deactivatedAt) ? new Date(employee.leftDate ?? employee.deactivatedAt).toISOString().slice(0, 10) : null;
+    const notRun: { month: string; amount: number | null; status: string; estimated: boolean; days?: number }[] = [];
+    if (endIso) {
+      const startIso = employee.joinDate ? new Date(employee.joinDate).toISOString().slice(0, 10) : null;
+      const lastMonth = runs[0]?.month as string | undefined;
+      let y: number, m: number;
+      if (lastMonth) { [y, m] = lastMonth.split("-").map(Number); m += 1; if (m > 12) { m = 1; y += 1; } }
+      else if (startIso) { y = Number(startIso.slice(0, 4)); m = Number(startIso.slice(5, 7)); }
+      else { y = Number(endIso.slice(0, 4)); m = Number(endIso.slice(5, 7)); }
+      const endKey = endIso.slice(0, 7);
+      const gross = ctc ? Number(ctc.grossMonthly) || 0 : 0;
+      let guard = 0;
+      while (`${y}-${String(m).padStart(2, "0")}` <= endKey && guard < 24) {
+        const key = `${y}-${String(m).padStart(2, "0")}`;
+        const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        let days = dim;
+        if (key === endKey) days = Number(endIso.slice(8, 10));
+        if (startIso && key === startIso.slice(0, 7)) days = Math.min(days, dim - Number(startIso.slice(8, 10)) + 1);
+        notRun.push({ month: key, amount: gross ? Math.round((gross * days) / dim) : null, status: "NOT_RUN", estimated: true, days });
+        m += 1; if (m > 12) { m = 1; y += 1; } guard++;
+      }
+    }
+    const pendingItems = [...unpaid, ...notRun].sort((a, b) => a.month.localeCompare(b.month));
+    const pendingTotal = pendingItems.reduce((t, r) => t + (r.amount || 0), 0);
     res.json({
       data: {
         employeeCode: ec, name: employee.name, territory: employee.territory, joinDate: employee.joinDate ?? null,
@@ -450,7 +477,8 @@ companyRouter.get(
           lastMonth: last ? { month: last.month, gross: (Number(last.grossEarnings) || 0) + (Number(last.arrears) || 0) + (Number(last.incentive) || 0) + (Number(last.otAmount) || 0), netPay: Number(last.netPay) || 0, incentive: Number(last.incentive) || 0, status: last.status, workingDays: last.workingDays, lwpDays: last.lwpDays } : null,
           bonusMonthly: ctc ? Number(ctc.bonus) || 0 : null, bonusAnnual: ctc ? Number(ctc.bonusAnnual) || 0 : null,
           ltaMonthly: ctc ? Number(ctc.lta) || 0 : null, ltaAnnual: ctc ? Number(ctc.ltaAnnual) || 0 : null,
-          grossMonthly: ctc ? Number(ctc.grossMonthly) || 0 : null
+          grossMonthly: ctc ? Number(ctc.grossMonthly) || 0 : null,
+          pending: { total: pendingTotal, items: pendingItems, hasEstimate: notRun.length > 0, noCtcForEstimate: notRun.length > 0 && !ctc }
         },
         leave: lb ? {
           year: lb.year ?? null,
