@@ -450,11 +450,15 @@ companyRouter.get(
     if (endIso) {
       const startIso = employee.joinDate ? new Date(employee.joinDate).toISOString().slice(0, 10) : null;
       const lastMonth = runs[0]?.month as string | undefined;
-      let y: number, m: number;
-      if (lastMonth) { [y, m] = lastMonth.split("-").map(Number); m += 1; if (m > 12) { m = 1; y += 1; } }
-      else if (startIso) { y = Number(startIso.slice(0, 4)); m = Number(startIso.slice(5, 7)); }
-      else { y = Number(endIso.slice(0, 4)); m = Number(endIso.slice(5, 7)); }
       const endKey = endIso.slice(0, 7);
+      // Only months the payroll system covers: from the company's FIRST payroll run month (never older months).
+      // If payroll was never run in the system, only the final (exit) month counts.
+      const firstRun = (await PayrollRunModel.findOne({ tenantSlug }).sort({ month: 1 }).select("month").lean()) as any;
+      const firstKey = firstRun?.month as string | undefined;
+      const nextOf = (k: string) => { let [yy, mm] = k.split("-").map(Number); mm += 1; if (mm > 12) { mm = 1; yy += 1; } return `${yy}-${String(mm).padStart(2, "0")}`; };
+      const candidates = [lastMonth ? nextOf(lastMonth) : null, startIso ? startIso.slice(0, 7) : null, firstKey ?? endKey].filter(Boolean) as string[];
+      const fromKey = candidates.sort().pop() as string;
+      let [y, m] = fromKey.split("-").map(Number);
       const gross = ctc ? Number(ctc.grossMonthly) || 0 : 0;
       let guard = 0;
       while (`${y}-${String(m).padStart(2, "0")}` <= endKey && guard < 24) {
@@ -475,8 +479,9 @@ companyRouter.get(
         leftDate: employee.leftDate ?? employee.deactivatedAt ?? null, status: employee.status,
         payroll: {
           lastMonth: last ? { month: last.month, gross: (Number(last.grossEarnings) || 0) + (Number(last.arrears) || 0) + (Number(last.incentive) || 0) + (Number(last.otAmount) || 0), netPay: Number(last.netPay) || 0, incentive: Number(last.incentive) || 0, status: last.status, workingDays: last.workingDays, lwpDays: last.lwpDays } : null,
-          bonusMonthly: ctc ? Number(ctc.bonus) || 0 : null, bonusAnnual: ctc ? Number(ctc.bonusAnnual) || 0 : null,
-          ltaMonthly: ctc ? Number(ctc.lta) || 0 : null, ltaAnnual: ctc ? Number(ctc.ltaAnnual) || 0 : null,
+          // yearly figure from the CTC sheet; when that cell is empty, monthly x 12
+          bonusMonthly: ctc ? Number(ctc.bonus) || 0 : null, bonusAnnual: ctc ? (Number(ctc.bonusAnnual) || (Number(ctc.bonus) || 0) * 12) : null,
+          ltaMonthly: ctc ? Number(ctc.lta) || 0 : null, ltaAnnual: ctc ? (Number(ctc.ltaAnnual) || (Number(ctc.lta) || 0) * 12) : null,
           grossMonthly: ctc ? Number(ctc.grossMonthly) || 0 : null,
           pending: { total: pendingTotal, items: pendingItems, hasEstimate: notRun.length > 0, noCtcForEstimate: notRun.length > 0 && !ctc }
         },
