@@ -1028,7 +1028,51 @@ const hrReporting: Tool = {
   }
 };
 
-export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster, hrCtc, hrReporting];
+// Dec 2026 -- Leave Entitlement (eligibility per employee + year): Employee Code, Year, CL, PL, SL, LOP.
+const hrLeaveEntitlement: Tool = {
+  key: "hr-leave-entitlement", title: "HR Leave Entitlement Upload", group: "Upload",
+  headers: ["Employee Code", "Employee Name", "Year", "CL", "PL", "SL", "LOP"],
+  required: ["Employee Code", "Year"], dateHeaders: [], templateSheet: "Leave_Entitlement",
+  aliases: A({ "Emp Code": "Employee Code", "Employee id": "Employee Code", "Employeecode": "Employee Code", "Name": "Employee Name", "FieldForce Name": "Employee Name", "Casual Leave": "CL", "Privilege Leave": "PL", "Earned Leave": "PL", "Sick Leave": "SL", "Loss of Pay": "LOP" }),
+  note: "One row per employee and year: CL, PL, SL, LOP eligibility (days). Empty cell = unchanged. Uploading again replaces the numbers.",
+  async load(tenant) { return loadEmployees(tenant); },
+  check(g, ctx, rowNo) {
+    const errors: Er[] = []; const warnings: string[] = [];
+    const code = g("Employee Code").replace(/\s+/g, "").toUpperCase();
+    if (!code) { errors.push({ field: "Employee Code", reason: "required" }); return { errors, key: `row${rowNo}` }; }
+    const emp = ctx.byCode.get(codeKey(code));
+    if (!emp) errors.push({ field: "Employee Code", reason: `employee ${code} not found` });
+    const name = g("Employee Name");
+    if (emp && name && !samePerson(emp.name, name)) warnings.push(`name "${name}" differs from ${code} "${emp.name}" - check the code`);
+    const year = Number(g("Year"));
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) errors.push({ field: "Year", reason: "must be a year like 2026" });
+    const vals: Record<string, number> = {};
+    for (const h of ["CL", "PL", "SL", "LOP"]) {
+      const raw = g(h); if (raw === "") continue;
+      const n = Number(raw.replace(/,/g, ""));
+      if (!Number.isFinite(n) || n < 0) errors.push({ field: h, reason: "must be a number, 0 or more" }); else vals[h.toLowerCase()] = n;
+    }
+    return { errors, warnings, key: `${codeKey(code)}|${year}`, value: { code: emp?.employeeCode || code, year, ...vals } };
+  },
+  async apply(tenant, items) {
+    const { saveEntitlements } = await import("./leave-entitlement.js");
+    const byYear = new Map<number, { row: number; value: any }[]>();
+    for (const it of items) byYear.set(it.value.year, [...(byYear.get(it.value.year) || []), it]);
+    let updated = 0; const errors: RowErr[] = []; const outcomes: { row: number; outcome: "inserted" | "updated" }[] = [];
+    for (const [year, list] of byYear) {
+      const r = await saveEntitlements(tenant, year, list.map((it) => ({ employeeCode: it.value.code, cl: it.value.cl, pl: it.value.pl, sl: it.value.sl, lop: it.value.lop })), "Excel upload");
+      updated += r.saved;
+      const bad = new Set(r.errors.map((e) => String(e.employeeCode).toUpperCase()));
+      for (const it of list) {
+        if (bad.has(String(it.value.code).toUpperCase())) errors.push({ row: it.row, field: "Employee Code", reason: r.errors.find((e) => String(e.employeeCode).toUpperCase() === String(it.value.code).toUpperCase())?.reason || "not saved" });
+        else outcomes.push({ row: it.row, outcome: "updated" });
+      }
+    }
+    return { inserted: 0, updated, errors, outcomes };
+  }
+};
+
+export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster, hrCtc, hrReporting, hrLeaveEntitlement];
 export const getTool = (key: string) => TOOLS.find((t) => t.key === key);
 
 // ── file parsing (server) ─────────────────────────────────────────────────

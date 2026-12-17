@@ -17,6 +17,7 @@ import { quizRouter } from "./quiz.routes.js";
 import { MASTERS } from "../masters/registry.js";
 import { getMasterModel } from "../models/master-record.model.js";
 import { withLeaveBalances } from "../utils/leave-balance.js";
+import { entitlementRows, leaveStatusRows, saveEntitlements } from "../utils/leave-entitlement.js";
 import { HttpError } from "../http/errors.js";
 import { AttendanceModel } from "../models/attendance.model.js";
 import { DcrModel } from "../models/dcr.model.js";
@@ -235,7 +236,7 @@ companyRouter.use(requireAuth, requireCompanyAdmin);
 companyRouter.use((req, _res, next) => { if (req.method !== "GET") clearCache(); next(); });
 // HR-only work (see hrOnly below): employee master writes, Change Password,
 // and the employee / leave / holiday bulk uploads. Admin can still view them.
-const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation", "hr-employee-master", "hr-ctc", "hr-reporting"]);
+const HR_UPLOAD_TOOLS = new Set(["field-force", "leave-bulk-upload", "holiday-fixation", "hr-employee-master", "hr-ctc", "hr-reporting", "hr-leave-entitlement"]);
 companyRouter.use("/masters/employees", (req, res, next) => (req.method === "GET" ? next() : hrOnly(req, res, next)));
 // Change Password is allowed from both Admin and HR (30 Nov 2026).
 companyRouter.use("/upload-tools", (req, res, next) => {
@@ -5033,6 +5034,44 @@ companyRouter.get(
     }
     const rows = await AttendanceModel.find(query).sort({ attendanceDate: -1 }).limit(2000).lean();
     res.json({ data: rows.map(serializeDocument) });
+  })
+);
+
+// Dec 2026 -- Leave Entitlement rebuild (HR): Entry (eligibility per employee + year) and Status View (taken in a month range).
+// ?root=<employee code> = that person + everyone under them (as in sanpharma); no root = all active employees.
+companyRouter.get(
+  "/leave-entitlement",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const year = Number(req.query.year) || new Date().getFullYear();
+    const root = typeof req.query.root === "string" && req.query.root.trim() ? req.query.root.trim() : null;
+    res.json({ data: { year, rows: await entitlementRows(tenantSlug, year, root) } });
+  })
+);
+companyRouter.put(
+  "/leave-entitlement",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({
+      year: z.number().int().min(2000).max(2100),
+      rows: z.array(z.object({ employeeCode: z.string().min(1), cl: z.number().optional(), pl: z.number().optional(), sl: z.number().optional(), lop: z.number().optional() })).max(2000)
+    }).parse(req.body);
+    const actor = await adminActor(req);
+    const r = await saveEntitlements(tenantSlug, body.year, body.rows, actor.name);
+    await audit("LEAVE_ENTITLEMENT_SAVED", "LeaveEntitlement", undefined, { tenantSlug, year: body.year, saved: r.saved, errors: r.errors.length });
+    res.json({ data: r });
+  })
+);
+companyRouter.get(
+  "/leave-status",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const year = Number(req.query.year) || new Date().getFullYear();
+    const fm = Math.min(12, Math.max(1, Number(req.query.fromMonth) || 1));
+    const tm = Math.min(12, Math.max(fm, Number(req.query.toMonth) || fm));
+    const root = typeof req.query.root === "string" && req.query.root.trim() ? req.query.root.trim() : null;
+    res.json({ data: { year, fromMonth: fm, toMonth: tm, rows: await leaveStatusRows(tenantSlug, year, fm, tm, root) } });
   })
 );
 
