@@ -112,3 +112,17 @@ export async function saveEntitlements(tenantSlug: string, year: number, rows: {
   }
   return { saved, errors };
 }
+
+// Dec 2026 -- one employee's own CL / PL / SL / LOP for the year (ESS "Apply for Leave" page).
+// pending = leave still waiting for the reporting manager (not yet taken off the balance).
+export async function myLeaveSummary(tenantSlug: string, employeeCode: string, year: number) {
+  const me = (await EmployeeModel.findOne({ tenantSlug, employeeCode }).lean()) as any;
+  if (!me) return null;
+  const elig = (await eligibilityMap(tenantSlug, year, [me])).get(me.employeeCode)!;
+  const from = new Date(Date.UTC(year, 0, 1)); const to = new Date(Date.UTC(year + 1, 0, 1));
+  const taken = (await takenMap(tenantSlug, [me.employeeCode], from, to)).get(me.employeeCode) ?? zero();
+  const pending = zero();
+  const waiting = (await LeaveApplicationModel.find({ tenantSlug, employeeCode: me.employeeCode, status: "PENDING", fromDate: { $gte: from, $lt: to } }).lean()) as any[];
+  for (const l of waiting) { const b = leaveBucketOf(String(l.leaveType ?? ""), Boolean(l.isLWP)); if (b) pending[b] += num(l.days); }
+  return { year, eligibility: elig.q, eligibilitySet: elig.set, taken, pending, balance: minus(elig.q, taken) };
+}

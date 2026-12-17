@@ -294,6 +294,20 @@ essRouter.get(
   })
 );
 
+// Dec 2026 -- own leave eligibility / taken / pending / balance (CL, PL, SL, LOP) for the year.
+essRouter.get(
+  "/leave/balance",
+  asyncHandler(async (req, res) => {
+    const { tenantSlug, employeeCode } = req.auth!;
+    const y = Number(req.query.year);
+    const year = Number.isInteger(y) && y > 2000 && y < 2100 ? y : new Date().getFullYear();
+    const { myLeaveSummary } = await import("../utils/leave-entitlement.js");
+    const data = await myLeaveSummary(tenantSlug!, employeeCode!, year);
+    if (!data) throw new HttpError(404, "Employee not found");
+    res.json({ data });
+  })
+);
+
 essRouter.get(
   "/leave/types",
   asyncHandler(async (req, res) => {
