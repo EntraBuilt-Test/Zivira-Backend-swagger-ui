@@ -14,6 +14,7 @@ import { PayrollRunModel } from "../models/payroll-run.model.js";
 import { CompOffModel } from "../models/comp-off.model.js";
 import { audit } from "../utils/audit.js";
 import { serializeDocument } from "../utils/serialize.js";
+import { afterManagerDecision, managerActor } from "../utils/approval-trail.js";
 
 // Employee Self-Service (ESS) — Zivira_HR_Client_Requirement_1B.docx
 // "complete employee journey": EMPLOYEE LOGIN -> CREATE PASSWORD ->
@@ -366,6 +367,45 @@ essRouter.post(
     res.status(201).json({ data: serializeDocument(row) });
   })
 );
+
+// ── Team leave approval (Dec 2026) ──────────────────────────────────
+// Office staff managers (HR portal "Employee Login") approve / decline the leave of the people who report to them.
+async function myTeam(tenantSlug: string, employeeCode: string) {
+  return (await EmployeeModel.find({ tenantSlug, reportingManager: { $in: [employeeCode, employeeCode.toUpperCase()] }, status: "ACTIVE" }).select("employeeCode name designation territory").lean()) as any[];
+}
+essRouter.get(
+  "/team-leave",
+  asyncHandler(async (req, res) => {
+    const { tenantSlug, employeeCode } = req.auth!;
+    const team = await myTeam(tenantSlug!, employeeCode!);
+    const byCode = new Map(team.map((t) => [t.employeeCode, t]));
+    const rows = team.length ? ((await LeaveApplicationModel.find({ tenantSlug, employeeCode: { $in: team.map((t) => t.employeeCode) } }).sort({ createdAt: -1 }).limit(300).lean()) as any[]) : [];
+    res.json({ data: { teamSize: team.length, leaves: rows.map((r) => ({ ...serializeDocument(r), employeeName: byCode.get(r.employeeCode)?.name ?? r.employeeCode, designation: byCode.get(r.employeeCode)?.designation ?? "" })) } });
+  })
+);
+async function decideTeamLeave(req: any, action: "Approved" | "Rejected", reason?: string) {
+  const { tenantSlug, employeeCode } = req.auth!;
+  const me = (await EmployeeModel.findOne({ tenantSlug, employeeCode }).select("employeeCode name").lean()) as any;
+  if (!me) throw new HttpError(404, "Employee record not found");
+  const leave = await LeaveApplicationModel.findOne({ _id: req.params.id, tenantSlug });
+  if (!leave) throw new HttpError(404, "Leave request not found");
+  const member = await EmployeeModel.findOne({ tenantSlug, employeeCode: leave.employeeCode, reportingManager: { $in: [me.employeeCode, String(me.employeeCode).toUpperCase()] } }).lean();
+  if (!member) throw new HttpError(403, "This leave request is not from your team");
+  if (leave.status !== "PENDING") throw new HttpError(400, `This request is already ${String(leave.status).toLowerCase()}`);
+  leave.status = action === "Approved" ? "APPROVED" : "REJECTED";
+  (leave as any).approvedBy = me.employeeCode;
+  (leave as any).approvedAt = new Date();
+  if (action === "Rejected") (leave as any).rejectReason = reason ?? null;
+  await leave.save();
+  await audit(action === "Approved" ? "MANAGER_LEAVE_APPROVED" : "MANAGER_LEAVE_REJECTED", "LeaveApplication", String(leave._id), { tenantSlug, managerCode: me.employeeCode, via: "ess" });
+  await afterManagerDecision({ tenantSlug: tenantSlug!, kind: "LEAVE", rec: leave, action, actor: managerActor(me), remarks: reason ?? "" });
+  return (await LeaveApplicationModel.findById(leave._id).lean()) ?? leave;
+}
+essRouter.post("/team-leave/:id/approve", asyncHandler(async (req, res) => { res.json({ data: serializeDocument((await decideTeamLeave(req, "Approved")) as any) }); }));
+essRouter.post("/team-leave/:id/reject", asyncHandler(async (req, res) => {
+  const { reason } = z.object({ reason: z.string().optional() }).parse(req.body ?? {});
+  res.json({ data: serializeDocument((await decideTeamLeave(req, "Rejected", reason)) as any) });
+}));
 
 // ── Payslips (own Payroll Run rows — Basic Tax Visibility included) ─
 essRouter.get(

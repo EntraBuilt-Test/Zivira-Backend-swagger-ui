@@ -5036,6 +5036,17 @@ companyRouter.get(
   })
 );
 
+// Dec 2026 -- HR app does not approve / decline leave: it goes to the employee's reporting manager.
+// HR can decide only when the employee has no active reporting manager.
+async function hrLeaveGuard(req: any, tenantSlug: string, leaveId: string) {
+  if (String(req.get?.("X-Zivira-App") || "").toLowerCase() !== "hr") return;
+  const leave = await LeaveApplicationModel.findOne({ _id: leaveId, tenantSlug }).select("employeeCode").lean() as any;
+  if (!leave) return;
+  const emp = await EmployeeModel.findOne({ tenantSlug, employeeCode: leave.employeeCode }).select("reportingManager").lean() as any;
+  const mgr = emp?.reportingManager ? await EmployeeModel.findOne({ tenantSlug, employeeCode: emp.reportingManager, status: "ACTIVE" }).select("employeeCode name").lean() as any : null;
+  if (mgr) throw new HttpError(403, `This leave is approved by the reporting manager ${mgr.name} (${mgr.employeeCode}), not by HR.`);
+}
+
 // ══════════════════════════════════════════════════════════════════════
 // Leave (Phase 1 MVP item) — HR side: list + approve/reject. Employee side
 // (apply) lives under /api/ess/leave in ess.routes.ts.
@@ -5047,9 +5058,20 @@ companyRouter.get(
     const query: Record<string, unknown> = { tenantSlug };
     if (typeof req.query.status === "string" && req.query.status.trim()) query.status = req.query.status.trim();
     const rows = await LeaveApplicationModel.find(query).sort({ createdAt: -1 }).lean();
-    const employees = await EmployeeModel.find({ tenantSlug }, { employeeCode: 1, name: 1 }).lean();
+    const employees = await EmployeeModel.find({ tenantSlug }, { employeeCode: 1, name: 1, reportingManager: 1, status: 1, officeStaff: 1 }).lean() as any[];
     const nameByCode = new Map(employees.map((e) => [e.employeeCode, e.name]));
-    const data = rows.map((r) => ({ ...serializeDocument(r), employeeName: nameByCode.get(r.employeeCode) ?? null }));
+    const byCode = new Map(employees.map((e) => [String(e.employeeCode).toUpperCase(), e]));
+    // Dec 2026 -- leave is approved by the employee's reporting manager (Manager app, or HR portal Employee Login for office staff).
+    const data = rows.map((r) => {
+      const emp = byCode.get(String(r.employeeCode).toUpperCase());
+      const mgr = emp?.reportingManager ? byCode.get(String(emp.reportingManager).toUpperCase()) : null;
+      const active = mgr && mgr.status === "ACTIVE";
+      return {
+        ...serializeDocument(r), employeeName: nameByCode.get(r.employeeCode) ?? null,
+        approverCode: active ? mgr.employeeCode : null, approverName: active ? mgr.name : null,
+        approverWhere: active ? (mgr.officeStaff ? "HR portal - Employee Login" : "Manager app") : null
+      };
+    });
     res.json({ data });
   })
 );
@@ -5058,6 +5080,7 @@ companyRouter.patch(
   "/leave/:id/approve",
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
+    await hrLeaveGuard(req, tenantSlug, req.params.id);
     // Round 59 -- records who approved (Admin), mirrors the decision onto the admin approval row, notifies the field user and manager chain
     const row = await adminDecideLeave(tenantSlug, req.params.id, "Approved", await adminActor(req), "");
     await audit("LEAVE_APPROVED", "LeaveApplication", String(row._id), { tenantSlug, employeeCode: row.employeeCode });
@@ -5070,6 +5093,7 @@ companyRouter.patch(
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
     const { reason } = z.object({ reason: z.string().optional() }).parse(req.body ?? {});
+    await hrLeaveGuard(req, tenantSlug, req.params.id);
     // Round 59 -- same trail; a Comp-Off credit spent by the application is given back inside adminDecideLeave
     const row = await adminDecideLeave(tenantSlug, req.params.id, "Rejected", await adminActor(req), reason ?? "");
     await audit("LEAVE_REJECTED", "LeaveApplication", String(row._id), { tenantSlug, employeeCode: row.employeeCode });
