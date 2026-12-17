@@ -966,8 +966,8 @@ const hrCtc: Tool = {
 // Manager Code); when the file has VACANT rows they replace all saved posts.
 const hrReporting: Tool = {
   key: "hr-reporting", title: "HR Reporting Managers Upload", group: "Upload",
-  headers: ["Employee Code", "Manager Code", "Designation", "Division", "HQ", "Name in organogram"],
-  required: ["Employee Code", "Manager Code"], dateHeaders: [], templateSheet: "Reporting",
+  headers: ["Employee Code", "Manager Code", "Designation", "Division", "HQ", "Name in organogram", "Effective Date"],
+  required: ["Employee Code", "Manager Code"], dateHeaders: ["Effective Date"], templateSheet: "Reporting",
   aliases: A({ "Emp Code": "Employee Code", "Employeecode": "Employee Code", "Reporting Manager Code": "Manager Code", "L1 Reporting manager employeecode": "Manager Code" }),
   note: "Employee Code + Manager Code. Manager Code NONE = top of the chart; empty = unchanged. Employee Code VACANT = open post (Designation, Division, HQ, Manager Code).",
   async load(tenant) { return loadEmployees(tenant); },
@@ -988,7 +988,8 @@ const hrReporting: Tool = {
     if (!emp) errors.push({ field: "Employee Code", reason: `employee ${code} not found` });
     if (emp && mgr && codeKey(emp.employeeCode) === codeKey(mgr.employeeCode)) errors.push({ field: "Manager Code", reason: "an employee cannot report to themselves" });
     if (!mgrRaw) warnings.push(`${code}: Manager Code empty - manager left unchanged`);
-    return { errors, warnings, key: codeKey(code), value: { vacant: false, code: emp?.employeeCode || code, mgr: clear ? "" : mgr?.employeeCode ?? null } };
+    const since = dateField(g, "Effective Date", errors, false);
+    return { errors, warnings, key: codeKey(code), value: { vacant: false, code: emp?.employeeCode || code, mgr: clear ? "" : mgr?.employeeCode ?? null, since, prevMgr: emp?.reportingManager ? codeKey(emp.reportingManager) : "" } };
   },
   async apply(tenant, items) {
     const warnings: { row: number; reason: string }[] = [];
@@ -1018,7 +1019,9 @@ const hrReporting: Tool = {
       const v = it.value; if (v.vacant) continue;
       if (loops.has(codeKey(v.code))) { errors.push({ row: it.row, field: "Manager Code", reason: "this would make a loop (the manager reports back to this employee)" }); continue; }
       if (v.mgr === null) { updated++; outcomes.push({ row: it.row, outcome: "updated" }); continue; }
-      await EmployeeModel.updateOne({ tenantSlug: tenant, employeeCode: v.code }, { $set: { reportingManager: v.mgr || null } });
+      // Effective Date from the file; otherwise today when the manager really changes.
+      const since = v.since ?? (codeKey(v.mgr || "") !== (v.prevMgr || "") ? new Date() : undefined);
+      await EmployeeModel.updateOne({ tenantSlug: tenant, employeeCode: v.code }, { $set: { reportingManager: v.mgr || null, ...(since !== undefined ? { reportingManagerSince: since } : {}) } });
       updated++; outcomes.push({ row: it.row, outcome: "updated" });
     }
     return { inserted, updated, errors, warnings, outcomes };

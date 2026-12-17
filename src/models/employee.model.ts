@@ -52,6 +52,8 @@ const employeeSchema = new Schema(
     // Dec 2026 -- office staff / senior managers who use NO app: their login is the HR portal's
     // "Employee Login" (portal EMPLOYEE) - only to see onboarding details and payslips.
     officeStaff: { type: Boolean },
+    // Dec 2026 -- date the current reporting manager took effect (greytHR "Effective Date").
+    reportingManagerSince: { type: Date, default: null },
     replacesEmployeeCode: { type: String, trim: true, default: null },
     deactivatedAt: { type: Date, default: null },
     sfCode: { type: String, trim: true, default: null },

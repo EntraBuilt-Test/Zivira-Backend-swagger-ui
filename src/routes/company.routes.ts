@@ -336,13 +336,13 @@ companyRouter.post(
       if (replaced.replacedByCode) throw new HttpError(400, `${replaced.name} (${replacesCode}) was already replaced by ${replaced.replacedByCode}.`);
     }
     const officeStaff = req.body?.officeStaff === true;
-    const employee = await EmployeeModel.create({ ...body, tenantSlug, ...(officeStaff ? { officeStaff: true } : {}), ...(replaced ? { replacesEmployeeCode: replaced.employeeCode } : {}) });
+    const employee = await EmployeeModel.create({ ...body, tenantSlug, ...(body.reportingManager ? { reportingManagerSince: (body as any).joinDate || new Date() } : {}), ...(officeStaff ? { officeStaff: true } : {}), ...(replaced ? { replacesEmployeeCode: replaced.employeeCode } : {}) });
     await audit("EMPLOYEE_CREATED", "Employee", String(employee._id), { tenantSlug, employeeCode: employee.employeeCode });
     let replacement: Record<string, unknown> | null = null;
     if (replaced) {
       const oldCode = String(replaced.employeeCode); const newCode = String(employee.employeeCode);
       // the old person's history (DCR, attendance, salary, documents) stays under the old code; only the POSITION moves:
-      const team = await EmployeeModel.updateMany({ tenantSlug, reportingManager: oldCode, status: "ACTIVE" }, { $set: { reportingManager: newCode } });
+      const team = await EmployeeModel.updateMany({ tenantSlug, reportingManager: oldCode, status: "ACTIVE" }, { $set: { reportingManager: newCode, reportingManagerSince: new Date() } });
       const vac = await OrgVacancyModel.updateMany({ tenantSlug, managerCode: oldCode }, { $set: { managerCode: newCode } });
       const chem = await DealerModel.updateMany({ tenantSlug, employeeCode: oldCode }, { $set: { employeeCode: newCode, employeeName: employee.name } });
       // SFC (fare chart routes) are copied so the old person's expense history keeps its own rows
@@ -389,6 +389,11 @@ companyRouter.patch(
       }
     }
     const patch: Record<string, unknown> = { ...body };
+    // Dec 2026 -- remember when the reporting manager changed (Organogram export "Effective Date").
+    if (body.reportingManager !== undefined) {
+      const cur = await EmployeeModel.findOne({ tenantSlug, employeeCode: req.params.employeeCode }).select("reportingManager").lean() as any;
+      if (String(cur?.reportingManager || "").toUpperCase() !== String(body.reportingManager || "").toUpperCase()) patch.reportingManagerSince = body.reportingManager ? new Date() : null;
+    }
     // Round 60 -- "Complete details" of an auto-created manager stub: setting the real employeeCode renames the stub and re-links every
     // report (reportingManager) in one step. Only a "code pending" stub may change its code.
     let relinked = 0;
@@ -636,7 +641,7 @@ companyRouter.get(
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
     const [employees, vacancies] = await Promise.all([
-      EmployeeModel.find({ tenantSlug, status: "ACTIVE" }).select("employeeCode name designation division territory state role reportingManager employmentStatus joinDate").lean(),
+      EmployeeModel.find({ tenantSlug, status: "ACTIVE" }).select("employeeCode name designation division territory state role reportingManager reportingManagerSince employmentStatus joinDate").lean(),
       OrgVacancyModel.find({ tenantSlug }).sort({ createdAt: 1 }).lean()
     ]);
     res.json({ data: { employees: (employees as any[]).map(serializeDocument), vacancies: (vacancies as any[]).map(serializeDocument) } });
@@ -655,7 +660,7 @@ companyRouter.post(
     if (!to) throw new HttpError(404, "New manager not found");
     const team = (await EmployeeModel.find({ tenantSlug, status: "ACTIVE", reportingManager: { $in: [body.fromCode, body.fromCode.toUpperCase()] } }).select("employeeCode").lean()) as any[];
     for (const t of team) if (await managerLoop(tenantSlug, t.employeeCode, to.employeeCode)) throw new HttpError(400, `${to.name} reports to ${t.employeeCode} - moving the team would make a loop.`);
-    const r = await EmployeeModel.updateMany({ tenantSlug, status: "ACTIVE", reportingManager: { $in: [body.fromCode, body.fromCode.toUpperCase()] } }, { $set: { reportingManager: to.employeeCode } });
+    const r = await EmployeeModel.updateMany({ tenantSlug, status: "ACTIVE", reportingManager: { $in: [body.fromCode, body.fromCode.toUpperCase()] } }, { $set: { reportingManager: to.employeeCode, reportingManagerSince: new Date() } });
     const v = await OrgVacancyModel.updateMany({ tenantSlug, managerCode: { $in: [body.fromCode, body.fromCode.toUpperCase()] } }, { $set: { managerCode: to.employeeCode } });
     await audit("ORG_MASS_TRANSFER", "Employee", body.fromCode, { tenantSlug, from: body.fromCode, to: to.employeeCode, moved: r.modifiedCount });
     res.json({ data: { moved: r.modifiedCount, vacanciesMoved: v.modifiedCount } });
