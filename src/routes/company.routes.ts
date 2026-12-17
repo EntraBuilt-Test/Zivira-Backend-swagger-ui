@@ -5036,15 +5036,14 @@ companyRouter.get(
   })
 );
 
-// Dec 2026 -- HR app does not approve / decline leave: it goes to the employee's reporting manager.
-// HR can decide only when the employee has no active reporting manager.
+// Dec 2026 -- the HR app never approves / declines leave: it goes to the employee's reporting manager.
 async function hrLeaveGuard(req: any, tenantSlug: string, leaveId: string) {
   if (String(req.get?.("X-Zivira-App") || "").toLowerCase() !== "hr") return;
   const leave = await LeaveApplicationModel.findOne({ _id: leaveId, tenantSlug }).select("employeeCode").lean() as any;
   if (!leave) return;
   const emp = await EmployeeModel.findOne({ tenantSlug, employeeCode: leave.employeeCode }).select("reportingManager").lean() as any;
   const mgr = emp?.reportingManager ? await EmployeeModel.findOne({ tenantSlug, employeeCode: emp.reportingManager, status: "ACTIVE" }).select("employeeCode name").lean() as any : null;
-  if (mgr) throw new HttpError(403, `This leave is approved by the reporting manager ${mgr.name} (${mgr.employeeCode}), not by HR.`);
+  throw new HttpError(403, mgr ? `This leave is approved by the reporting manager ${mgr.name} (${mgr.employeeCode}), not by HR.` : "Leave is approved by the reporting manager. This employee has no active reporting manager - set one in the Organogram.");
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -5069,7 +5068,9 @@ companyRouter.get(
       return {
         ...serializeDocument(r), employeeName: nameByCode.get(r.employeeCode) ?? null,
         approverCode: active ? mgr.employeeCode : null, approverName: active ? mgr.name : null,
-        approverWhere: active ? (mgr.officeStaff ? "HR portal - Employee Login" : "Manager app") : null
+        approverWhere: active ? (mgr.officeStaff ? "HR portal - Employee Login" : "Manager app") : null,
+        employeeActive: emp ? emp.status === "ACTIVE" : false,
+        approvedByName: r.approvedBy ? (byCode.get(String(r.approvedBy).toUpperCase())?.name ?? null) : null
       };
     });
     res.json({ data });
