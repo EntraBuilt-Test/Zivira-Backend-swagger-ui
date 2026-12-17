@@ -15,6 +15,7 @@ import { CompOffModel } from "../models/comp-off.model.js";
 import { audit } from "../utils/audit.js";
 import { serializeDocument } from "../utils/serialize.js";
 import { afterManagerDecision, managerActor } from "../utils/approval-trail.js";
+import { PayrollMonthModel } from "../models/payroll-month.model.js";
 
 // Employee Self-Service (ESS) — Zivira_HR_Client_Requirement_1B.docx
 // "complete employee journey": EMPLOYEE LOGIN -> CREATE PASSWORD ->
@@ -431,7 +432,9 @@ essRouter.get(
     const rows = await PayrollRunModel.find({ tenantSlug, employeeCode, status: { $in: ["HR_APPROVED", "LOCKED"] } })
       .sort({ month: -1 })
       .lean();
-    res.json({ data: rows.map(serializeDocument) });
+    // Dec 2026 -- months HR put on "Employee View: Hold" in Payroll Overview are not shown yet.
+    const held = new Set((await PayrollMonthModel.find({ tenantSlug, employeeViewHeld: true }, { month: 1 }).lean()).map((d: any) => d.month));
+    res.json({ data: rows.filter((r) => !held.has(r.month)).map(serializeDocument) });
   })
 );
 
@@ -440,7 +443,7 @@ essRouter.get(
   asyncHandler(async (req, res) => {
     const { tenantSlug, employeeCode } = req.auth!;
     const row = await PayrollRunModel.findOne({ _id: req.params.id, tenantSlug, employeeCode, status: { $in: ["HR_APPROVED", "LOCKED"] } }).lean();
-    if (!row) throw new HttpError(404, "Payslip not found");
+    if (!row || (await PayrollMonthModel.exists({ tenantSlug, month: row.month, employeeViewHeld: true }))) throw new HttpError(404, "Payslip not found");
     res.json({ data: serializeDocument(row) });
   })
 );

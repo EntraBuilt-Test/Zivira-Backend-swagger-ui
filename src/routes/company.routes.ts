@@ -87,6 +87,8 @@ import { enrichWithEmployeeNames } from "../utils/enrich-employee-names.js";
 import { computeComplianceRows } from "../utils/compliance.js";
 import { syncPayrollStatuses } from "../utils/payroll.js";
 import { PayrollStatusModel } from "../models/payroll-status.model.js";
+import { payrollMonthOf } from "../models/payroll-month.model.js";
+import { payrollOverviewRouter } from "./payroll-overview.routes.js";
 import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { PayrollRunModel } from "../models/payroll-run.model.js";
 import { OnboardingModel } from "../models/onboarding.model.js";
@@ -247,6 +249,7 @@ companyRouter.use("/masters", mastersRouter);
 companyRouter.use("/masters", uploadsRouter);
 companyRouter.use("/upload-tools", uploadToolsRouter);
 companyRouter.use("/info", infoAdminRouter);
+companyRouter.use("/payroll", payrollOverviewRouter);
 companyRouter.use("/masters", mastersActionsRouter);
 // Round 13 mandate 1 — dashboard.routes.ts's own header comment already
 // documented "Mounted at /company/dashboards", but it was never actually
@@ -4475,9 +4478,17 @@ companyRouter.post(
   "/payroll/runs",
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
-    const { month } = z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }).parse(req.body);
+    const { month, employeeCode: onlyCode } = z.object({ month: z.string().regex(/^\d{4}-\d{2}$/), employeeCode: z.string().optional() }).parse(req.body);
 
-    const employees = await EmployeeModel.find({ tenantSlug, status: "ACTIVE" }).lean();
+    // Dec 2026 -- Payroll Overview switches: locked inputs / locked payroll stop processing;
+    // "Stop Salary Processing" employees are left out of the month.
+    const pm = await payrollMonthOf(tenantSlug, month);
+    if (pm.payrollLocked) throw new HttpError(400, "Payroll for this month is locked. Unlock it in Payroll Overview first.");
+    if (pm.inputsLocked) throw new HttpError(400, "Payroll inputs for this month are locked. Unlock them in Payroll Overview first.");
+    const stopped = new Set(pm.stopSalary.map((s) => s.employeeCode));
+
+    const employees = (await EmployeeModel.find({ tenantSlug, status: "ACTIVE", ...(onlyCode ? { employeeCode: onlyCode } : {}) }).lean())
+      .filter((e) => !stopped.has(e.employeeCode));
     const created: unknown[] = [];
     const skipped: string[] = [];
     const refreshed: string[] = [];
@@ -4612,6 +4623,7 @@ companyRouter.patch(
     const row = await PayrollRunModel.findOne({ _id: req.params.id, tenantSlug });
     if (!row) throw new HttpError(404, "Payroll run record not found");
     if (row.status === "LOCKED") throw new HttpError(400, "Locked payroll runs cannot be modified");
+    if ((await payrollMonthOf(tenantSlug, row.month)).inputsLocked) throw new HttpError(400, "Payroll inputs for this month are locked");
 
     const body = z.object({
       incentive: z.number().min(0).optional(),
