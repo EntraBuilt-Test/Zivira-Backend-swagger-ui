@@ -17,7 +17,7 @@ import { quizRouter } from "./quiz.routes.js";
 import { MASTERS } from "../masters/registry.js";
 import { getMasterModel } from "../models/master-record.model.js";
 import { withLeaveBalances } from "../utils/leave-balance.js";
-import { entitlementRows, leaveStatusRows, saveEntitlements } from "../utils/leave-entitlement.js";
+import { entitlementRows, leaveStatusRows, saveEntitlements, overBalanceLwpDays } from "../utils/leave-entitlement.js";
 import { HttpError } from "../http/errors.js";
 import { AttendanceModel } from "../models/attendance.model.js";
 import { DcrModel } from "../models/dcr.model.js";
@@ -4480,10 +4480,29 @@ companyRouter.post(
     const employees = await EmployeeModel.find({ tenantSlug, status: "ACTIVE" }).lean();
     const created: unknown[] = [];
     const skipped: string[] = [];
+    const refreshed: string[] = [];
 
     for (const employee of employees) {
-      const existing = await PayrollRunModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, month }).lean();
-      if (existing) { skipped.push(employee.employeeCode); continue; }
+      const existing = await PayrollRunModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, month });
+      if (existing) {
+        // Dec 2026 -- a DRAFT row is refreshed for LWP (leave approved after the first Generate,
+        // or paid leave beyond the balance). Approved / locked rows are never touched.
+        if (existing.status === "DRAFT") {
+          const lwp = (await computeLwpDays(tenantSlug, employee.employeeCode, month))
+            + (await sumApprovedLwpLeaveDaysInMonth(tenantSlug, employee.employeeCode, month))
+            + (await overBalanceLwpDays(tenantSlug, employee as any, month));
+          if (lwp !== existing.lwpDays) {
+            existing.lwpDays = lwp;
+            existing.lwpDeduction = existing.workingDays ? Math.round((existing.grossEarnings / existing.workingDays) * lwp) : 0;
+            existing.netPay = existing.grossEarnings - existing.lwpDeduction - existing.loanDeduction + existing.arrears + (existing.incentive ?? 0) - (existing.estimatedTax ?? 0)
+              - existing.pfEmployee - existing.professionalTax - existing.esiEmployee + existing.otAmount;
+            await existing.save();
+            refreshed.push(employee.employeeCode);
+            continue;
+          }
+        }
+        skipped.push(employee.employeeCode); continue;
+      }
 
       const structure = await SalaryStructureModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE" })
         .sort({ effectiveFrom: -1 })
@@ -4502,7 +4521,9 @@ companyRouter.post(
       // if applicable -> Payroll": HR-approved leave applications marked
       // isLWP also count as unpaid days, on top of plain ABSENT attendance.
       const leaveLwpDays = await sumApprovedLwpLeaveDaysInMonth(tenantSlug, employee.employeeCode, month);
-      const lwpDays = lwpDaysFromAttendance + leaveLwpDays;
+      // Dec 2026 -- CL / PL / SL taken beyond the year's eligibility is unpaid too.
+      const overBalanceDays = await overBalanceLwpDays(tenantSlug, employee as any, month);
+      const lwpDays = lwpDaysFromAttendance + leaveLwpDays + overBalanceDays;
       const lwpDeduction = Math.round((grossEarnings / workingDays) * lwpDays);
 
       // Phase 1 MVP items: Loan (EMI deduction) and Arrears (one-off
@@ -4559,8 +4580,8 @@ companyRouter.post(
       created.push(serializeDocument(row));
     }
 
-    await audit("PAYROLL_RUN_GENERATED", "PayrollRun", undefined, { tenantSlug, month, createdCount: created.length, skippedCount: skipped.length });
-    res.status(201).json({ data: created, skipped, month });
+    await audit("PAYROLL_RUN_GENERATED", "PayrollRun", undefined, { tenantSlug, month, createdCount: created.length, skippedCount: skipped.length, refreshedCount: refreshed.length });
+    res.status(201).json({ data: created, skipped, refreshed, month });
   })
 );
 

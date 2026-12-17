@@ -126,3 +126,26 @@ export async function myLeaveSummary(tenantSlug: string, employeeCode: string, y
   for (const l of waiting) { const b = leaveBucketOf(String(l.leaveType ?? ""), Boolean(l.isLWP)); if (b) pending[b] += num(l.days); }
   return { year, eligibility: elig.q, eligibilitySet: elig.set, taken, pending, balance: minus(elig.q, taken) };
 }
+
+// Dec 2026 -- payroll: paid leave (CL / PL / SL) taken MORE than the employee's eligibility
+// for the year is unpaid. Returns the extra days that fall in this payroll month (YYYY-MM).
+// Only when HR has set the eligibility for that year (no row = rules not entered yet = 0, nothing cut).
+// Comp-Off leave and leave already marked Loss of Pay are not counted here.
+export async function overBalanceLwpDays(tenantSlug: string, employee: { employeeCode: string; name?: string }, month: string) {
+  const [year, mon] = month.split("-").map((v) => parseInt(v, 10));
+  const el = (await eligibilityMap(tenantSlug, year, [employee])).get(employee.employeeCode);
+  if (!el || !el.set) return 0;
+  const yearStart = new Date(Date.UTC(year, 0, 1)); const monStart = new Date(Date.UTC(year, mon - 1, 1)); const monEnd = new Date(Date.UTC(year, mon, 1));
+  const leaves = (await LeaveApplicationModel.find({
+    tenantSlug, employeeCode: employee.employeeCode, status: "APPROVED", isLWP: { $ne: true }, compOffId: null,
+    fromDate: { $gte: yearStart, $lt: monEnd }
+  }).lean()) as any[];
+  const before = zero(); const through = zero();
+  for (const l of leaves) {
+    const b = leaveBucketOf(String(l.leaveType ?? ""), false); if (!b || b === "lop") continue;
+    through[b] += num(l.days); if (new Date(l.fromDate) < monStart) before[b] += num(l.days);
+  }
+  let extra = 0;
+  for (const b of ["cl", "pl", "sl"] as const) extra += Math.max(0, through[b] - el.q[b]) - Math.max(0, before[b] - el.q[b]);
+  return Math.max(0, extra);
+}
