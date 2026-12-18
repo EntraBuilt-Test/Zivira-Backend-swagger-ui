@@ -3,6 +3,7 @@
 import { AttendanceModel } from "../models/attendance.model.js";
 import { LeaveApplicationModel } from "../models/leave-application.model.js";
 import { overBalanceLwpMap } from "./leave-entitlement.js";
+import { StatutoryRuleModel } from "../models/statutory-rule.model.js";
 
 const n = (v: unknown) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
 
@@ -37,4 +38,33 @@ export async function lopAutoMap(tenantSlug: string, employees: { employeeCode: 
     out.set(c, { absent: a, lwpLeave: l, overBalance: o, auto: a + l + o });
   }
   return out;
+}
+
+// PF / ESI / PT with the tenant's ACTIVE Payroll Settings rules (same maths as payroll processing).
+export async function activeRuleOf(tenantSlug: string) {
+  return (await StatutoryRuleModel.findOne({ tenantSlug, status: "ACTIVE" }).sort({ createdAt: -1 }).lean()) as any;
+}
+export function statutoryOf(rule: any, basic: number, grossEarnings: number, month?: string) {
+  if (!rule) return null;
+  const pfWage = Number(rule.pfWageCeiling) > 0 ? Math.min(basic, rule.pfWageCeiling) : basic;
+  const pfEmployee = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployeeRate) / 100) : 0;
+  const pfEmployer = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployerRate) / 100) : 0;
+  let professionalTax = 0;
+  if (rule.ptEnabled) {
+    const slab = (rule.ptSlabs as any[] ?? []).find((s) => grossEarnings >= s.minGross && (s.maxGross === null || s.maxGross === undefined || grossEarnings <= s.maxGross));
+    const isFeb = typeof month === "string" && month.slice(5, 7) === "02";
+    professionalTax = slab ? (isFeb && slab.februaryAmount !== null && slab.februaryAmount !== undefined ? slab.februaryAmount : slab.amount) : 0;
+  }
+  let esiEmployee = 0, esiEmployer = 0;
+  if (rule.esiEnabled && grossEarnings <= rule.esiWageCeiling) {
+    esiEmployee = Math.round((grossEarnings * rule.esiEmployeeRate) / 100);
+    esiEmployer = Math.round((grossEarnings * rule.esiEmployerRate) / 100);
+  }
+  return { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer };
+}
+export function applyStatutory(row: any, st: ReturnType<typeof statutoryOf>) {
+  if (!st) return false;
+  let changed = false;
+  for (const k of ["pfEmployee", "pfEmployer", "professionalTax", "esiEmployee", "esiEmployer"] as const) if (row[k] !== st[k]) { row[k] = st[k]; changed = true; }
+  return changed;
 }

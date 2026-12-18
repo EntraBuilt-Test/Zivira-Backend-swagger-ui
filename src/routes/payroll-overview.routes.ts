@@ -15,7 +15,7 @@ import { LoanModel } from "../models/loan.model.js";
 import { ArrearModel } from "../models/arrear.model.js";
 import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { ReimbursementModel } from "../models/reimbursement.model.js";
-import { lopAutoMap, payrollNetOf, lwpDeductionOf } from "../utils/payroll-calc.js";
+import { lopAutoMap, payrollNetOf, lwpDeductionOf, activeRuleOf, statutoryOf, applyStatutory } from "../utils/payroll-calc.js";
 import { serializeDocument } from "../utils/serialize.js";
 import { FinalSettlementModel } from "../models/final-settlement.model.js";
 import { AttendanceModel } from "../models/attendance.model.js";
@@ -216,7 +216,9 @@ payrollOverviewRouter.put(
     if (row) {
       const emp = (await EmployeeModel.findOne({ tenantSlug, employeeCode: body.employeeCode }).lean()) as any;
       const days = body.days !== null ? body.days : (await lopAutoMap(tenantSlug, [emp ?? { employeeCode: body.employeeCode }], month)).get(body.employeeCode)?.auto ?? 0;
-      row.lwpDays = days; row.lwpDeduction = lwpDeductionOf(row, days); row.netPay = payrollNetOf(row);
+      row.lwpDays = days; row.lwpDeduction = lwpDeductionOf(row, days);
+      applyStatutory(row, statutoryOf(await activeRuleOf(tenantSlug), row.basic, row.grossEarnings, month));
+      row.netPay = payrollNetOf(row);
       await row.save();
     }
     await audit("PAYROLL_LOP_DAYS_SET", "PayrollMonth", undefined, { tenantSlug, month, employeeCode: body.employeeCode, days: body.days, by: actor.name });
@@ -508,10 +510,13 @@ async function refreshDraftLop(tenantSlug: string, month: string, codes: string[
   const ov = new Map(pm.lopOverrides.map((o) => [o.employeeCode, Number(o.days) || 0]));
   const emps = (await EmployeeModel.find({ tenantSlug, employeeCode: { $in: rows.map((r) => r.employeeCode) } }, { employeeCode: 1, name: 1 }).lean()) as any[];
   const auto = await lopAutoMap(tenantSlug, emps, month);
+  const rule = await activeRuleOf(tenantSlug);
   let n = 0;
   for (const r of rows) {
     const days = ov.has(r.employeeCode) ? ov.get(r.employeeCode)! : auto.get(r.employeeCode)?.auto ?? 0;
-    if (days !== r.lwpDays) { r.lwpDays = days; r.lwpDeduction = lwpDeductionOf(r, days); r.netPay = payrollNetOf(r); await r.save(); n++; }
+    let changed = applyStatutory(r, statutoryOf(rule, r.basic, r.grossEarnings, month));
+    if (days !== r.lwpDays) { r.lwpDays = days; r.lwpDeduction = lwpDeductionOf(r, days); changed = true; }
+    if (changed) { r.netPay = payrollNetOf(r); await r.save(); n++; }
   }
   return n;
 }
