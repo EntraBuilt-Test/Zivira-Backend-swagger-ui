@@ -18,6 +18,9 @@ import { ReimbursementModel } from "../models/reimbursement.model.js";
 import { lopAutoMap, payrollNetOf, lwpDeductionOf } from "../utils/payroll-calc.js";
 import { serializeDocument } from "../utils/serialize.js";
 import { FinalSettlementModel } from "../models/final-settlement.model.js";
+import { AttendanceModel } from "../models/attendance.model.js";
+import { HolidayModel } from "../models/holiday.model.js";
+import { LeaveApplicationModel } from "../models/leave-application.model.js";
 import { audit } from "../utils/audit.js";
 
 export const payrollOverviewRouter = Router();
@@ -487,5 +490,120 @@ payrollOverviewRouter.post(
     await row.save();
     await audit(settle ? "FFS_SETTLED" : "FFS_REOPENED", "FinalSettlement", String(row._id), { tenantSlug, employeeCode: code, net: row.netPayable, by: actor.name });
     res.json({ data: serializeDocument(row) });
+  })
+);
+
+// ═════════ Dec 2026 -- PAYROLL TEST DATA (temporary, for HR testing) ═════════
+// Creates one month of realistic attendance for 10 office staff (Mon-Sat, Sunday + state holidays off,
+// approved leave = LEAVE, a few ABSENT days, punch in ~09:30 / out ~18:30 IST) marked testBatch = TEST-<month>.
+// Days that already have a real attendance row are left alone. "Remove" deletes only the marked rows and
+// puts the LOP of their DRAFT payroll rows back.
+const TEST_ABSENCES = [0, 1, 2, 0, 3, 1, 0, 2, 1, 0]; // absent days per person (10 people)
+const batchOf = (month: string) => `TEST-${month}`;
+
+async function refreshDraftLop(tenantSlug: string, month: string, codes: string[]) {
+  const rows = await PayrollRunModel.find({ tenantSlug, month, employeeCode: { $in: codes }, status: "DRAFT" });
+  if (!rows.length) return 0;
+  const pm = await payrollMonthOf(tenantSlug, month);
+  const ov = new Map(pm.lopOverrides.map((o) => [o.employeeCode, Number(o.days) || 0]));
+  const emps = (await EmployeeModel.find({ tenantSlug, employeeCode: { $in: rows.map((r) => r.employeeCode) } }, { employeeCode: 1, name: 1 }).lean()) as any[];
+  const auto = await lopAutoMap(tenantSlug, emps, month);
+  let n = 0;
+  for (const r of rows) {
+    const days = ov.has(r.employeeCode) ? ov.get(r.employeeCode)! : auto.get(r.employeeCode)?.auto ?? 0;
+    if (days !== r.lwpDays) { r.lwpDays = days; r.lwpDeduction = lwpDeductionOf(r, days); r.netPay = payrollNetOf(r); await r.save(); n++; }
+  }
+  return n;
+}
+
+payrollOverviewRouter.get(
+  "/test-attendance",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month);
+    const agg = await AttendanceModel.aggregate([
+      { $match: { tenantSlug, testBatch: batchOf(month) } },
+      { $group: { _id: "$employeeCode", days: { $sum: 1 }, absent: { $sum: { $cond: [{ $eq: ["$status", "ABSENT"] }, 1, 0] } }, leave: { $sum: { $cond: [{ $eq: ["$status", "LEAVE"] }, 1, 0] } } } }
+    ]);
+    const emps = (await EmployeeModel.find({ tenantSlug, employeeCode: { $in: agg.map((a: any) => a._id) } }, { employeeCode: 1, name: 1, designation: 1, territory: 1 }).lean()) as any[];
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    res.json({ data: { month, batch: batchOf(month), people: agg.map((a: any) => ({ ...who2(by.get(a._id), a._id), days: a.days, absent: a.absent, leave: a.leave })).sort((x, y) => x.name.localeCompare(y.name)) } });
+  })
+);
+
+payrollOverviewRouter.post(
+  "/test-attendance",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const { month, employeeCodes } = z.object({ month: z.string().regex(MONTH), employeeCodes: z.array(z.string()).max(10).optional() }).parse(req.body);
+    const batch = batchOf(month);
+    if (await AttendanceModel.exists({ tenantSlug, testBatch: batch })) throw new HttpError(400, `Test attendance for ${month} already exists. Remove it first.`);
+    const pm = await payrollMonthOf(tenantSlug, month);
+    if (pm.payrollLocked) throw new HttpError(400, "Payroll for this month is locked");
+
+    // the 10 people: given codes, else office staff (Pandiya Raja E0273 first) who are active and have a salary
+    let emps: any[];
+    if (employeeCodes?.length) {
+      emps = (await EmployeeModel.find({ tenantSlug, employeeCode: { $in: employeeCodes }, status: "ACTIVE" }).lean()) as any[];
+    } else {
+      const office = (await EmployeeModel.find({ tenantSlug, officeStaff: true, status: "ACTIVE" }).lean()) as any[];
+      const withSalary = new Set((await SalaryStructureModel.find({ tenantSlug, status: "ACTIVE", employeeCode: { $in: office.map((e) => e.employeeCode) } }, { employeeCode: 1 }).lean()).map((s: any) => s.employeeCode));
+      emps = office.filter((e) => withSalary.has(e.employeeCode)).sort((a, b) => (a.employeeCode === "E0273" ? -1 : b.employeeCode === "E0273" ? 1 : String(a.employeeCode).localeCompare(String(b.employeeCode)))).slice(0, 10);
+    }
+    if (!emps.length) throw new HttpError(400, "No active office staff with a salary found");
+
+    const [y, m] = month.split("-").map(Number);
+    const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const start = new Date(Date.UTC(y, m - 1, 1)); const end = new Date(Date.UTC(y, m, 1));
+    const codes = emps.map((e) => e.employeeCode);
+    const [existing, leaves, holidays] = await Promise.all([
+      AttendanceModel.find({ tenantSlug, employeeCode: { $in: codes }, attendanceDate: { $gte: start, $lt: end } }, { employeeCode: 1, attendanceDate: 1 }).lean(),
+      LeaveApplicationModel.find({ tenantSlug, employeeCode: { $in: codes }, status: "APPROVED", fromDate: { $lt: end }, toDate: { $gte: start } }).lean(),
+      HolidayModel.find({ tenantSlug, status: "ACTIVE", otherHolidayDate: { $gte: start, $lt: end } }).lean()
+    ]);
+    const taken = new Set((existing as any[]).map((a) => `${a.employeeCode}|${new Date(a.attendanceDate).getUTCDate()}`));
+    const docs: any[] = [];
+    emps.forEach((e, i) => {
+      const hol = new Set((holidays as any[]).filter((h) => e.state && String(h.stateName).toLowerCase() === String(e.state).toLowerCase()).map((h) => new Date(h.otherHolidayDate).getUTCDate()));
+      const leaveDays = new Set<number>();
+      for (const l of leaves as any[]) {
+        if (l.employeeCode !== e.employeeCode) continue;
+        for (let d = new Date(l.fromDate); d <= new Date(l.toDate); d = new Date(d.getTime() + 86400000)) if (d >= start && d < end) leaveDays.add(d.getUTCDate());
+      }
+      const workDays: number[] = [];
+      for (let d = 1; d <= dim; d++) { const dt = new Date(Date.UTC(y, m - 1, d)); if (dt.getUTCDay() !== 0 && !hol.has(d)) workDays.push(d); }
+      // absent days spread through the month, never on a leave day
+      const want = TEST_ABSENCES[i % TEST_ABSENCES.length];
+      const absent = new Set<number>();
+      for (let k = 0; k < want; k++) { let idx = Math.floor(((k + 1) * workDays.length) / (want + 1)) + (i % 3); while (idx < workDays.length && leaveDays.has(workDays[idx])) idx++; if (idx < workDays.length) absent.add(workDays[idx]); }
+      for (const d of workDays) {
+        if (taken.has(`${e.employeeCode}|${d}`)) continue;
+        const base = { tenantSlug, employeeCode: e.employeeCode, attendanceDate: new Date(Date.UTC(y, m - 1, d)), testBatch: batchOf(month) };
+        if (leaveDays.has(d)) { docs.push({ ...base, status: "LEAVE" }); continue; }
+        if (absent.has(d)) { docs.push({ ...base, status: "ABSENT" }); continue; }
+        // punch in 09:10-09:50 IST (03:40-04:20 UTC), out 18:15-18:55 IST - same every run for the same person/day
+        const jitter = (d * 7 + i * 13) % 40;
+        docs.push({ ...base, status: "PRESENT", checkInAt: new Date(Date.UTC(y, m - 1, d, 3, 40 + jitter)), checkOutAt: new Date(Date.UTC(y, m - 1, d, 12, 45 + ((d * 11 + i * 5) % 40))) });
+      }
+    });
+    if (docs.length) await AttendanceModel.insertMany(docs, { ordered: false });
+    const refreshed = await refreshDraftLop(tenantSlug, month, codes);
+    const actor = await adminActor(req);
+    await audit("PAYROLL_TEST_ATTENDANCE_CREATED", "Attendance", undefined, { tenantSlug, month, people: codes.length, rows: docs.length, by: actor.name });
+    res.status(201).json({ data: { month, people: codes, rows: docs.length, refreshedDraftRows: refreshed } });
+  })
+);
+
+payrollOverviewRouter.delete(
+  "/test-attendance/:month",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.params.month);
+    const codes = (await AttendanceModel.distinct("employeeCode", { tenantSlug, testBatch: batchOf(month) })) as string[];
+    const del = await AttendanceModel.deleteMany({ tenantSlug, testBatch: batchOf(month) });
+    const refreshed = await refreshDraftLop(tenantSlug, month, codes);
+    const actor = await adminActor(req);
+    await audit("PAYROLL_TEST_ATTENDANCE_REMOVED", "Attendance", undefined, { tenantSlug, month, rows: del.deletedCount, by: actor.name });
+    res.json({ data: { month, removed: del.deletedCount, people: codes.length, refreshedDraftRows: refreshed } });
   })
 );

@@ -8,7 +8,10 @@ const attendanceSchema = new Schema(
     status: { type: String, enum: ["PRESENT", "ABSENT", "LEAVE"], default: "PRESENT", index: true },
     checkInAt: { type: Date },
     checkOutAt: { type: Date },
-    workTypeCode: { type: String, default: null } // Round 41 item 7
+    workTypeCode: { type: String, default: null }, // Round 41 item 7
+    // Dec 2026 -- payroll testing: rows made by "Create test attendance" carry the batch id so
+    // "Remove test data" deletes only them (real punches never have it).
+    testBatch: { type: String, default: null, index: true }
   },
   { timestamps: true }
 );
