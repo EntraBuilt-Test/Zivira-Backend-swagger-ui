@@ -1,5 +1,6 @@
 import bcrypt from "bcryptjs";
 import { Router } from "express";
+import { EmployeeModel } from "../models/employee.model.js";
 import { z } from "zod";
 import { asyncHandler } from "../http/async-handler.js";
 import { requireAuth, signToken } from "../http/auth.js";
@@ -31,6 +32,19 @@ authRouter.post("/login", asyncHandler(async (req, res) => {
 
   if (!valid) {
     throw new HttpError(401, "Invalid credentials");
+  }
+
+  // Dec 2026 -- a Field / Manager app login takes its role from the CURRENT employee record
+  // (designation changes / uploads update the employee but never touched the login, so a promoted
+  // ABM kept "MR" and the Manager app said "Manager access required").
+  if (user.portal === "FIELD_FORCE" && user.tenantSlug) {
+    const code = user.employeeCode || user.username;
+    const emp = (await EmployeeModel.findOne({ tenantSlug: user.tenantSlug, employeeCode: { $in: [code, String(code).toUpperCase()] } }).select("role").lean()) as any;
+    const VALID = ["NBH", "BH", "RBM", "ZBM", "ABM", "SR_MR", "MR"];
+    if (emp && VALID.includes(emp.role) && emp.role !== user.role) {
+      user.role = emp.role;
+      await UserModel.updateOne({ _id: user._id }, { $set: { role: emp.role } });
+    }
   }
 
   const token = signToken({

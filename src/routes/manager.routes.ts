@@ -58,12 +58,22 @@ async function getManagerProfile(userId: string) {
   // IMPORTANT (PRD 8.1 / Section 14 issue #12): Manager user records must
   // have role=ABM or RBM but portal MUST remain FIELD_FORCE. Never change
   // the portal field to ADMIN — only the role differs from an MR.
-  if (user.portal !== "FIELD_FORCE" || !MANAGER_ROLES.includes(user.role)) {
-    throw new HttpError(403, "Manager access required");
+  if (user.portal !== "FIELD_FORCE") {
+    throw new HttpError(403, "Manager access required - this login is for the HR portal (office staff), not the Manager app");
   }
   // Named logins (e.g. fieldzivira) point at an employee via user.employeeCode.
   const emp = await EmployeeModel.findOne({ tenantSlug: user.tenantSlug, employeeCode: { $in: [user.employeeCode || user.username, (user.employeeCode || user.username).toUpperCase()] } });
   if (!emp) throw new HttpError(404, "Employee profile not found");
+  // Dec 2026 -- manager = the CURRENT employee role (or anyone with an active team), not only the role
+  // saved on the login when it was made; the login is brought up to date here.
+  if (!MANAGER_ROLES.includes(user.role)) {
+    const empIsMgr = MANAGER_ROLES.includes(String(emp.role));
+    const hasTeam = !empIsMgr && (await EmployeeModel.exists({ tenantSlug: user.tenantSlug, reportingManager: emp.employeeCode, status: "ACTIVE" }));
+    if (!empIsMgr && !hasTeam) {
+      throw new HttpError(403, `Manager access required - ${emp.employeeCode} is ${emp.designation || emp.role} with no team. Use the Field app.`);
+    }
+    if (empIsMgr) await UserModel.updateOne({ _id: user._id }, { $set: { role: emp.role } });
+  }
   return emp;
 }
 
