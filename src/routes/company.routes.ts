@@ -89,7 +89,7 @@ import { syncPayrollStatuses } from "../utils/payroll.js";
 import { PayrollStatusModel } from "../models/payroll-status.model.js";
 import { payrollMonthOf } from "../models/payroll-month.model.js";
 import { ReimbursementModel } from "../models/reimbursement.model.js";
-import { lopAutoMap, payrollNetOf, lwpDeductionOf } from "../utils/payroll-calc.js";
+import { lopAutoMap, payrollNetOf, lwpDeductionOf, workingDaysFor } from "../utils/payroll-calc.js";
 import { payrollOverviewRouter } from "./payroll-overview.routes.js";
 import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { PayrollRunModel } from "../models/payroll-run.model.js";
@@ -4515,6 +4515,9 @@ companyRouter.post(
         // Approved / locked rows are never touched.
         if (existing.status === "DRAFT") {
           let changed = false;
+          // cutoff dates may have changed -> working days
+          const wd = await workingDaysFor(tenantSlug, month, employee.state, pm.cutoff);
+          if (wd !== existing.workingDays) { existing.workingDays = wd; existing.lwpDeduction = lwpDeductionOf(existing, existing.lwpDays); changed = true; }
           const lwp = lopFor(employee.employeeCode);
           if (lwp !== existing.lwpDays) { existing.lwpDays = lwp; existing.lwpDeduction = lwpDeductionOf(existing, lwp); changed = true; }
           const newArrears = await ArrearModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "PENDING" });
@@ -4549,7 +4552,7 @@ companyRouter.post(
       const allowance = Math.round((structure.ctc * structure.allowancePercent) / 100);
       const grossEarnings = basic + hra + allowance;
 
-      const workingDays = await computeWorkingDays(tenantSlug, month, employee.state);
+      const workingDays = await workingDaysFor(tenantSlug, month, employee.state, pm.cutoff);
       // Zivira_HR_Client_Requirement_1A.docx §25 "Leave -> Attendance -> LWP if applicable -> Payroll":
       // ABSENT attendance + approved Loss of Pay leave + (Dec 2026) paid leave beyond eligibility,
       // or HR's corrected days from Employee LOP Days.

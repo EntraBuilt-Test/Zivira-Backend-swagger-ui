@@ -9,7 +9,7 @@ import { EmployeeModel } from "../models/employee.model.js";
 import { PayrollRunModel } from "../models/payroll-run.model.js";
 import { PayrollStatusModel } from "../models/payroll-status.model.js";
 import { OnboardingModel } from "../models/onboarding.model.js";
-import { PayrollMonthModel, payrollMonthOf } from "../models/payroll-month.model.js";
+import { PayrollMonthModel, payrollMonthOf, cutoffRange } from "../models/payroll-month.model.js";
 import { adminActor } from "../utils/approval-trail.js";
 import { LoanModel } from "../models/loan.model.js";
 import { ArrearModel } from "../models/arrear.model.js";
@@ -63,6 +63,7 @@ payrollOverviewRouter.get(
     });
 
     const settings = await payrollMonthOf(tenantSlug, month);
+    const cutDays = Math.round((cutoffRange(settings.cutoff).end.getTime() - cutoffRange(settings.cutoff).start.getTime()) / 86400000);
     const [runs, prevCount, emps, holds] = await Promise.all([
       PayrollRunModel.find({ tenantSlug, month }).lean(),
       PayrollRunModel.countDocuments({ tenantSlug, month: shift(month, -1) }),
@@ -94,7 +95,7 @@ payrollOverviewRouter.get(
         status: !runs.length ? "NOT_PROCESSED" : runs.every((r) => r.status === "LOCKED") ? "LOCKED" : runs.every((r) => r.status !== "DRAFT") ? "APPROVED" : "IN_PROGRESS",
         rows: runs.length,
         approved: runs.filter((r) => r.status !== "DRAFT").length,
-        payout: { netPay: net, grossPay: gross, deductions: gross - net, workDays: daysInMonth },
+        payout: { netPay: net, grossPay: gross, deductions: gross - net, workDays: cutDays },
         employees: {
           total: runs.length || active.length, previous: prevCount, activeEmployees: active.length,
           additions, separations, exclusions: settings.stopSalary.map((s) => ({ ...who(s.employeeCode), reason: s.reason ?? "" })), settlements: settledFfs.map((f) => ({ ...who(f.employeeCode), netPay: n(f.netPayable), reason: "FFS settled" }))
@@ -115,8 +116,27 @@ payrollOverviewRouter.put(
     const tenantSlug = req.auth!.tenantSlug!;
     const month = String(req.params.month);
     if (!MONTH.test(month)) throw new HttpError(400, "Month must be YYYY-MM");
-    const body = z.object({ inputsLocked: z.boolean().optional(), employeeViewHeld: z.boolean().optional(), payrollLocked: z.boolean().optional() }).parse(req.body);
+    const body = z.object({
+      inputsLocked: z.boolean().optional(), employeeViewHeld: z.boolean().optional(), payrollLocked: z.boolean().optional(),
+      // cutoff dates; null = back to 1st - last day of the month
+      cutoffFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(), cutoffTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional()
+    }).parse(req.body);
     const actor = await adminActor(req);
+    if (body.cutoffFrom !== undefined || body.cutoffTo !== undefined) {
+      const cur = await payrollMonthOf(tenantSlug, month);
+      if (cur.payrollLocked || cur.inputsLocked) throw new HttpError(400, "Unlock the payroll / payroll inputs before changing the cutoff dates");
+      if (body.cutoffFrom && body.cutoffTo) {
+        const f = new Date(`${body.cutoffFrom}T00:00:00Z`), t = new Date(`${body.cutoffTo}T00:00:00Z`);
+        const span = (t.getTime() - f.getTime()) / 86400000 + 1;
+        if (span < 1) throw new HttpError(400, "The 'to' date must be on or after the 'from' date");
+        if (span > 45) throw new HttpError(400, "The cutoff period can be at most 45 days");
+        const [y, m] = month.split("-").map(Number);
+        const mid = new Date(Date.UTC(y, m - 1, 15));
+        if (f > mid || t < mid) throw new HttpError(400, `The cutoff period must include the 15th of ${month}`);
+      } else if ((body.cutoffFrom === null) !== (body.cutoffTo === null)) {
+        throw new HttpError(400, "Give both cutoff dates, or reset both");
+      }
+    }
     if (body.payrollLocked === true) {
       const rows = await PayrollRunModel.countDocuments({ tenantSlug, month });
       if (!rows) throw new HttpError(400, "Process the payroll for this month before locking it");
@@ -557,38 +577,41 @@ payrollOverviewRouter.post(
     }
     if (!emps.length) throw new HttpError(400, "No active office staff with a salary found");
 
-    const [y, m] = month.split("-").map(Number);
-    const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const start = new Date(Date.UTC(y, m - 1, 1)); const end = new Date(Date.UTC(y, m, 1));
+    // the month's cutoff period (default 1st - last day)
+    const { start, end } = cutoffRange(pm.cutoff);
+    const iso = (d: Date) => d.toISOString().slice(0, 10);
     const codes = emps.map((e) => e.employeeCode);
     const [existing, leaves, holidays] = await Promise.all([
       AttendanceModel.find({ tenantSlug, employeeCode: { $in: codes }, attendanceDate: { $gte: start, $lt: end } }, { employeeCode: 1, attendanceDate: 1 }).lean(),
       LeaveApplicationModel.find({ tenantSlug, employeeCode: { $in: codes }, status: "APPROVED", fromDate: { $lt: end }, toDate: { $gte: start } }).lean(),
       HolidayModel.find({ tenantSlug, status: "ACTIVE", otherHolidayDate: { $gte: start, $lt: end } }).lean()
     ]);
-    const taken = new Set((existing as any[]).map((a) => `${a.employeeCode}|${new Date(a.attendanceDate).getUTCDate()}`));
+    const taken = new Set((existing as any[]).map((a) => `${a.employeeCode}|${iso(new Date(a.attendanceDate))}`));
     const docs: any[] = [];
     emps.forEach((e, i) => {
-      const hol = new Set((holidays as any[]).filter((h) => e.state && String(h.stateName).toLowerCase() === String(e.state).toLowerCase()).map((h) => new Date(h.otherHolidayDate).getUTCDate()));
-      const leaveDays = new Set<number>();
+      const hol = new Set((holidays as any[]).filter((h) => e.state && String(h.stateName).toLowerCase() === String(e.state).toLowerCase()).map((h) => iso(new Date(h.otherHolidayDate))));
+      const leaveDays = new Set<string>();
       for (const l of leaves as any[]) {
         if (l.employeeCode !== e.employeeCode) continue;
-        for (let d = new Date(l.fromDate); d <= new Date(l.toDate); d = new Date(d.getTime() + 86400000)) if (d >= start && d < end) leaveDays.add(d.getUTCDate());
+        for (let d = new Date(l.fromDate); d <= new Date(l.toDate); d = new Date(d.getTime() + 86400000)) if (d >= start && d < end) leaveDays.add(iso(d));
       }
-      const workDays: number[] = [];
-      for (let d = 1; d <= dim; d++) { const dt = new Date(Date.UTC(y, m - 1, d)); if (dt.getUTCDay() !== 0 && !hol.has(d)) workDays.push(d); }
-      // absent days spread through the month, never on a leave day
+      const workDays: Date[] = [];
+      for (let d = new Date(start); d < end; d = new Date(d.getTime() + 86400000)) if (d.getUTCDay() !== 0 && !hol.has(iso(d))) workDays.push(d);
+      // absent days spread through the period, never on a leave day
       const want = TEST_ABSENCES[i % TEST_ABSENCES.length];
-      const absent = new Set<number>();
-      for (let k = 0; k < want; k++) { let idx = Math.floor(((k + 1) * workDays.length) / (want + 1)) + (i % 3); while (idx < workDays.length && leaveDays.has(workDays[idx])) idx++; if (idx < workDays.length) absent.add(workDays[idx]); }
-      for (const d of workDays) {
-        if (taken.has(`${e.employeeCode}|${d}`)) continue;
-        const base = { tenantSlug, employeeCode: e.employeeCode, attendanceDate: new Date(Date.UTC(y, m - 1, d)), testBatch: batchOf(month) };
-        if (leaveDays.has(d)) { docs.push({ ...base, status: "LEAVE" }); continue; }
-        if (absent.has(d)) { docs.push({ ...base, status: "ABSENT" }); continue; }
+      const absent = new Set<string>();
+      for (let k = 0; k < want; k++) { let idx = Math.floor(((k + 1) * workDays.length) / (want + 1)) + (i % 3); while (idx < workDays.length && leaveDays.has(iso(workDays[idx]))) idx++; if (idx < workDays.length) absent.add(iso(workDays[idx])); }
+      for (const day of workDays) {
+        const key = iso(day);
+        if (taken.has(`${e.employeeCode}|${key}`)) continue;
+        const base = { tenantSlug, employeeCode: e.employeeCode, attendanceDate: new Date(day), testBatch: batchOf(month) };
+        if (leaveDays.has(key)) { docs.push({ ...base, status: "LEAVE" }); continue; }
+        if (absent.has(key)) { docs.push({ ...base, status: "ABSENT" }); continue; }
         // punch in 09:10-09:50 IST (03:40-04:20 UTC), out 18:15-18:55 IST - same every run for the same person/day
-        const jitter = (d * 7 + i * 13) % 40;
-        docs.push({ ...base, status: "PRESENT", checkInAt: new Date(Date.UTC(y, m - 1, d, 3, 40 + jitter)), checkOutAt: new Date(Date.UTC(y, m - 1, d, 12, 45 + ((d * 11 + i * 5) % 40))) });
+        const d = day.getUTCDate();
+        const inAt = new Date(day.getTime() + (3 * 60 + 40 + ((d * 7 + i * 13) % 40)) * 60000);
+        const outAt = new Date(day.getTime() + (12 * 60 + 45 + ((d * 11 + i * 5) % 40)) * 60000);
+        docs.push({ ...base, status: "PRESENT", checkInAt: inAt, checkOutAt: outAt });
       }
     });
     if (docs.length) await AttendanceModel.insertMany(docs, { ordered: false });

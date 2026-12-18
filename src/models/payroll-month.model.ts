@@ -24,6 +24,9 @@ const payrollMonthSchema = new Schema(
       type: [new Schema({ employeeCode: String, days: Number, reason: String, by: String, at: Date }, { _id: false })],
       default: []
     },
+    // Cutoff dates (YYYY-MM-DD) - attendance / LOP period for this payroll month. null = 1st to last day of the month.
+    cutoffFrom: { type: String, default: null },
+    cutoffTo: { type: String, default: null },
     updatedBy: { type: String, default: null }
   },
   { timestamps: true }
@@ -32,9 +35,23 @@ payrollMonthSchema.index({ tenantSlug: 1, month: 1 }, { unique: true });
 
 export const PayrollMonthModel = mongoose.model("PayrollMonth", payrollMonthSchema);
 
+// Default cutoff = calendar month.
+export function defaultCutoff(month: string) {
+  const [y, m] = month.split("-").map(Number);
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return { from: `${month}-01`, to: `${month}-${String(last).padStart(2, "0")}` };
+}
+// [start, endExclusive) as UTC dates for queries
+export function cutoffRange(c: { from: string; to: string }) {
+  const start = new Date(`${c.from}T00:00:00Z`); const end = new Date(new Date(`${c.to}T00:00:00Z`).getTime() + 86400000);
+  return { start, end };
+}
+
 export async function payrollMonthOf(tenantSlug: string, month: string) {
   const row = (await PayrollMonthModel.findOne({ tenantSlug, month }).lean()) as any;
+  const def = defaultCutoff(month);
   return {
+    cutoff: { from: row?.cutoffFrom || def.from, to: row?.cutoffTo || def.to, custom: Boolean(row?.cutoffFrom || row?.cutoffTo) },
     inputsLocked: Boolean(row?.inputsLocked),
     employeeViewHeld: Boolean(row?.employeeViewHeld),
     payrollLocked: Boolean(row?.payrollLocked),

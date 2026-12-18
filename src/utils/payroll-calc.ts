@@ -4,6 +4,8 @@ import { AttendanceModel } from "../models/attendance.model.js";
 import { LeaveApplicationModel } from "../models/leave-application.model.js";
 import { overBalanceLwpMap } from "./leave-entitlement.js";
 import { StatutoryRuleModel } from "../models/statutory-rule.model.js";
+import { HolidayModel } from "../models/holiday.model.js";
+import { payrollMonthOf, cutoffRange } from "../models/payroll-month.model.js";
 
 const n = (v: unknown) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
 
@@ -17,9 +19,9 @@ export function lwpDeductionOf(r: any, days: number) {
 }
 
 // Automatic LOP days for many employees: ABSENT attendance + approved Loss of Pay leave + paid leave beyond eligibility.
+// Uses the month's cutoff dates (Payroll Overview > Cutoff, default 1st - last day).
 export async function lopAutoMap(tenantSlug: string, employees: { employeeCode: string; name?: string }[], month: string) {
-  const [year, mon] = month.split("-").map((v) => parseInt(v, 10));
-  const start = new Date(Date.UTC(year, mon - 1, 1)); const end = new Date(Date.UTC(year, mon, 1));
+  const { start, end } = cutoffRange((await payrollMonthOf(tenantSlug, month)).cutoff);
   const codes = employees.map((e) => e.employeeCode);
   const [absent, lwpLeaves, over] = await Promise.all([
     AttendanceModel.aggregate([
@@ -67,4 +69,19 @@ export function applyStatutory(row: any, st: ReturnType<typeof statutoryOf>) {
   let changed = false;
   for (const k of ["pfEmployee", "pfEmployer", "professionalTax", "esiEmployee", "esiEmployer"] as const) if (row[k] !== st[k]) { row[k] = st[k]; changed = true; }
   return changed;
+}
+
+// Working days of a payroll month = days in the cutoff period - Sundays - the state's holidays in it.
+export async function workingDaysFor(tenantSlug: string, month: string, state: string | null | undefined, cutoff?: { from: string; to: string }) {
+  const c = cutoff ?? (await payrollMonthOf(tenantSlug, month)).cutoff;
+  const { start, end } = cutoffRange(c);
+  let days = 0;
+  const sundays = new Set<string>();
+  for (let d = new Date(start); d < end; d = new Date(d.getTime() + 86400000)) { days++; if (d.getUTCDay() === 0) sundays.add(d.toISOString().slice(0, 10)); }
+  const hol = new Set<string>();
+  if (state) {
+    const rows = (await HolidayModel.find({ tenantSlug, stateName: state, status: "ACTIVE", otherHolidayDate: { $gte: start, $lt: end } }).lean()) as any[];
+    for (const h of rows) { const k = new Date(h.otherHolidayDate).toISOString().slice(0, 10); if (!sundays.has(k)) hol.add(k); }
+  }
+  return Math.max(1, days - sundays.size - hol.size);
 }
