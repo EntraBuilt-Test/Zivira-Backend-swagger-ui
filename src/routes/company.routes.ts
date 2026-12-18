@@ -17,7 +17,7 @@ import { quizRouter } from "./quiz.routes.js";
 import { MASTERS } from "../masters/registry.js";
 import { getMasterModel } from "../models/master-record.model.js";
 import { withLeaveBalances } from "../utils/leave-balance.js";
-import { entitlementRows, leaveStatusRows, saveEntitlements, overBalanceLwpDays } from "../utils/leave-entitlement.js";
+import { entitlementRows, leaveStatusRows, saveEntitlements } from "../utils/leave-entitlement.js";
 import { HttpError } from "../http/errors.js";
 import { AttendanceModel } from "../models/attendance.model.js";
 import { DcrModel } from "../models/dcr.model.js";
@@ -88,6 +88,8 @@ import { computeComplianceRows } from "../utils/compliance.js";
 import { syncPayrollStatuses } from "../utils/payroll.js";
 import { PayrollStatusModel } from "../models/payroll-status.model.js";
 import { payrollMonthOf } from "../models/payroll-month.model.js";
+import { ReimbursementModel } from "../models/reimbursement.model.js";
+import { lopAutoMap, payrollNetOf, lwpDeductionOf } from "../utils/payroll-calc.js";
 import { payrollOverviewRouter } from "./payroll-overview.routes.js";
 import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { PayrollRunModel } from "../models/payroll-run.model.js";
@@ -4492,22 +4494,32 @@ companyRouter.post(
     const created: unknown[] = [];
     const skipped: string[] = [];
     const refreshed: string[] = [];
+    // Dec 2026 -- LOP days: HR's correction (Employee LOP Days page) wins, otherwise the automatic count
+    // (ABSENT attendance + Loss of Pay leave + paid leave beyond eligibility).
+    const lopAuto = await lopAutoMap(tenantSlug, employees as any[], month);
+    const lopOverride = new Map(pm.lopOverrides.map((o) => [o.employeeCode, Number(o.days) || 0]));
+    const lopFor = (code: string) => (lopOverride.has(code) ? lopOverride.get(code)! : lopAuto.get(code)?.auto ?? 0);
+    const [py, pmo] = month.split("-").map(Number);
+    const monthEnd = new Date(Date.UTC(py, pmo, 1));
 
     for (const employee of employees) {
       const existing = await PayrollRunModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, month });
       if (existing) {
-        // Dec 2026 -- a DRAFT row is refreshed for LWP (leave approved after the first Generate,
-        // or paid leave beyond the balance). Approved / locked rows are never touched.
+        // Dec 2026 -- a DRAFT row is refreshed: LOP days, new arrears and new reimbursements for the month.
+        // Approved / locked rows are never touched.
         if (existing.status === "DRAFT") {
-          const lwp = (await computeLwpDays(tenantSlug, employee.employeeCode, month))
-            + (await sumApprovedLwpLeaveDaysInMonth(tenantSlug, employee.employeeCode, month))
-            + (await overBalanceLwpDays(tenantSlug, employee as any, month));
-          if (lwp !== existing.lwpDays) {
-            existing.lwpDays = lwp;
-            existing.lwpDeduction = existing.workingDays ? Math.round((existing.grossEarnings / existing.workingDays) * lwp) : 0;
-            existing.netPay = existing.grossEarnings - existing.lwpDeduction - existing.loanDeduction + existing.arrears + (existing.incentive ?? 0) - (existing.estimatedTax ?? 0)
-              - existing.pfEmployee - existing.professionalTax - existing.esiEmployee + existing.otAmount;
+          let changed = false;
+          const lwp = lopFor(employee.employeeCode);
+          if (lwp !== existing.lwpDays) { existing.lwpDays = lwp; existing.lwpDeduction = lwpDeductionOf(existing, lwp); changed = true; }
+          const newArrears = await ArrearModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "PENDING" });
+          if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s, a) => s + a.amount, 0); changed = true; }
+          const newReimb = await ReimbursementModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "APPROVED" });
+          if (newReimb.length) { (existing as any).reimbursement = ((existing as any).reimbursement ?? 0) + newReimb.reduce((s, a) => s + a.amount, 0); changed = true; }
+          if (changed) {
+            existing.netPay = payrollNetOf(existing);
             await existing.save();
+            if (newArrears.length) await ArrearModel.updateMany({ _id: { $in: newArrears.map((a) => a._id) } }, { status: "APPLIED" });
+            if (newReimb.length) await ReimbursementModel.updateMany({ _id: { $in: newReimb.map((a) => a._id) } }, { status: "APPLIED" });
             refreshed.push(employee.employeeCode);
             continue;
           }
@@ -4515,8 +4527,9 @@ companyRouter.post(
         skipped.push(employee.employeeCode); continue;
       }
 
-      const structure = await SalaryStructureModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE" })
-        .sort({ effectiveFrom: -1 })
+      // Salary Revisions: the latest structure that has started by the end of this month.
+      const structure = await SalaryStructureModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE", effectiveFrom: { $lt: monthEnd } })
+        .sort({ effectiveFrom: -1, createdAt: -1 })
         .lean();
       if (!structure) { skipped.push(employee.employeeCode); continue; }
 
@@ -4526,24 +4539,21 @@ companyRouter.post(
       const grossEarnings = basic + hra + allowance;
 
       const workingDays = await computeWorkingDays(tenantSlug, month, employee.state);
-      const lwpDaysFromAttendance = await computeLwpDays(tenantSlug, employee.employeeCode, month);
-
-      // Zivira_HR_Client_Requirement_1A.docx §25 "Leave -> Attendance -> LWP
-      // if applicable -> Payroll": HR-approved leave applications marked
-      // isLWP also count as unpaid days, on top of plain ABSENT attendance.
-      const leaveLwpDays = await sumApprovedLwpLeaveDaysInMonth(tenantSlug, employee.employeeCode, month);
-      // Dec 2026 -- CL / PL / SL taken beyond the year's eligibility is unpaid too.
-      const overBalanceDays = await overBalanceLwpDays(tenantSlug, employee as any, month);
-      const lwpDays = lwpDaysFromAttendance + leaveLwpDays + overBalanceDays;
+      // Zivira_HR_Client_Requirement_1A.docx §25 "Leave -> Attendance -> LWP if applicable -> Payroll":
+      // ABSENT attendance + approved Loss of Pay leave + (Dec 2026) paid leave beyond eligibility,
+      // or HR's corrected days from Employee LOP Days.
+      const lwpDays = lopFor(employee.employeeCode);
       const lwpDeduction = Math.round((grossEarnings / workingDays) * lwpDays);
 
       // Phase 1 MVP items: Loan (EMI deduction) and Arrears (one-off
       // adjustment), both picked up automatically at generation time.
-      const loan = await LoanModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE" }).sort({ createdAt: 1 });
+      const loan = await LoanModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE", startMonth: { $lte: month } }).sort({ createdAt: 1 });
       const loanDeduction = loan ? Math.min(loan.emiAmount, loan.remainingBalance) : 0;
 
       const pendingArrears = await ArrearModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "PENDING" });
       const arrears = pendingArrears.reduce((sum, a) => sum + a.amount, 0);
+      const pendingReimb = await ReimbursementModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "APPROVED" });
+      const reimbursement = pendingReimb.reduce((sum, a) => sum + a.amount, 0);
 
       // Phase 2 "Advanced Statutory Calculations" (PF/PT/ESI) and "OT" —
       // computed from whichever StatutoryRule is ACTIVE for the tenant
@@ -4552,7 +4562,7 @@ companyRouter.post(
       const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, basic, grossEarnings);
       const { otHours, otAmount } = await computeOvertimeForMonth(tenantSlug, employee.employeeCode, month, rule, basic, workingDays);
 
-      const netPay = grossEarnings - lwpDeduction - loanDeduction + arrears - pfEmployee - professionalTax - esiEmployee + otAmount;
+      const netPay = payrollNetOf({ grossEarnings, lwpDeduction, loanDeduction, arrears, pfEmployee, professionalTax, esiEmployee, otAmount, reimbursement });
 
       const row = await PayrollRunModel.create({
         tenantSlug,
@@ -4575,6 +4585,7 @@ companyRouter.post(
         esiEmployer,
         otHours,
         otAmount,
+        reimbursement,
         netPay,
         status: "DRAFT"
       });
@@ -4586,6 +4597,9 @@ companyRouter.post(
       }
       if (pendingArrears.length) {
         await ArrearModel.updateMany({ _id: { $in: pendingArrears.map((a) => a._id) } }, { status: "APPLIED" });
+      }
+      if (pendingReimb.length) {
+        await ReimbursementModel.updateMany({ _id: { $in: pendingReimb.map((a) => a._id) } }, { status: "APPLIED" });
       }
 
       created.push(serializeDocument(row));
@@ -4635,8 +4649,7 @@ companyRouter.patch(
     if (body.incentiveNote !== undefined) row.incentiveNote = body.incentiveNote;
     if (body.estimatedTax !== undefined) row.estimatedTax = body.estimatedTax;
 
-    row.netPay = row.grossEarnings - row.lwpDeduction - row.loanDeduction + row.arrears + row.incentive - row.estimatedTax
-      - row.pfEmployee - row.professionalTax - row.esiEmployee + row.otAmount;
+    row.netPay = payrollNetOf(row);
     await row.save();
     await audit("PAYROLL_RUN_UPDATED", "PayrollRun", String(row._id), { tenantSlug, employeeCode: row.employeeCode, month: row.month });
     res.json({ data: serializeDocument(row) });

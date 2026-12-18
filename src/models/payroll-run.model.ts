@@ -41,6 +41,11 @@ const payrollRunSchema = new Schema(
     // across the month, paid at otRatePerHour (or a derived hourly rate).
     otHours: { type: Number, default: 0 },
     otAmount: { type: Number, default: 0 },
+    // Dec 2026 -- greytHR-style payroll: approved reimbursements paid with this month (added to net, not gross),
+    // and payout (Bank Transfer / Cash) marking.
+    reimbursement: { type: Number, default: 0 },
+    paidAt: { type: Date, default: null },
+    payMode: { type: String, enum: ["BANK", "CASH", null], default: null },
     netPay: { type: Number, required: true },
     roundingRule: { type: String, default: "NEAREST_RUPEE" },
     status: { type: String, enum: ["DRAFT", "HR_APPROVED", "LOCKED"], default: "DRAFT", index: true },

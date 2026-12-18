@@ -149,3 +149,31 @@ export async function overBalanceLwpDays(tenantSlug: string, employee: { employe
   for (const b of ["cl", "pl", "sl"] as const) extra += Math.max(0, through[b] - el.q[b]) - Math.max(0, before[b] - el.q[b]);
   return Math.max(0, extra);
 }
+
+// Same as overBalanceLwpDays, for many employees at once (Employee LOP Days page).
+export async function overBalanceLwpMap(tenantSlug: string, employees: { employeeCode: string; name?: string }[], month: string) {
+  const out = new Map<string, number>();
+  if (!employees.length) return out;
+  const [year, mon] = month.split("-").map((v) => parseInt(v, 10));
+  const elig = await eligibilityMap(tenantSlug, year, employees);
+  const codes = employees.filter((e) => elig.get(e.employeeCode)?.set).map((e) => e.employeeCode);
+  if (!codes.length) return out;
+  const yearStart = new Date(Date.UTC(year, 0, 1)); const monStart = new Date(Date.UTC(year, mon - 1, 1)); const monEnd = new Date(Date.UTC(year, mon, 1));
+  const leaves = (await LeaveApplicationModel.find({
+    tenantSlug, employeeCode: { $in: codes }, status: "APPROVED", isLWP: { $ne: true }, compOffId: null,
+    fromDate: { $gte: yearStart, $lt: monEnd }
+  }).lean()) as any[];
+  const before = new Map<string, Q>(); const through = new Map<string, Q>();
+  for (const l of leaves) {
+    const b = leaveBucketOf(String(l.leaveType ?? ""), false); if (!b || b === "lop") continue;
+    const t = through.get(l.employeeCode) ?? zero(); t[b] += num(l.days); through.set(l.employeeCode, t);
+    if (new Date(l.fromDate) < monStart) { const bf = before.get(l.employeeCode) ?? zero(); bf[b] += num(l.days); before.set(l.employeeCode, bf); }
+  }
+  for (const c of codes) {
+    const el = elig.get(c)!.q; const t = through.get(c) ?? zero(); const bf = before.get(c) ?? zero();
+    let extra = 0;
+    for (const b of ["cl", "pl", "sl"] as const) extra += Math.max(0, t[b] - el[b]) - Math.max(0, bf[b] - el[b]);
+    if (extra > 0) out.set(c, extra);
+  }
+  return out;
+}

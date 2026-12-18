@@ -19,6 +19,11 @@ const payrollMonthSchema = new Schema(
       type: [new Schema({ employeeCode: String, reason: String, by: String, at: Date }, { _id: false })],
       default: []
     },
+    // Employee LOP Days: HR's corrected LOP days for the month (replaces the automatic count).
+    lopOverrides: {
+      type: [new Schema({ employeeCode: String, days: Number, reason: String, by: String, at: Date }, { _id: false })],
+      default: []
+    },
     updatedBy: { type: String, default: null }
   },
   { timestamps: true }
@@ -33,6 +38,7 @@ export async function payrollMonthOf(tenantSlug: string, month: string) {
     inputsLocked: Boolean(row?.inputsLocked),
     employeeViewHeld: Boolean(row?.employeeViewHeld),
     payrollLocked: Boolean(row?.payrollLocked),
-    stopSalary: (row?.stopSalary ?? []) as { employeeCode: string; reason?: string; by?: string; at?: Date }[]
+    stopSalary: (row?.stopSalary ?? []) as { employeeCode: string; reason?: string; by?: string; at?: Date }[],
+    lopOverrides: (row?.lopOverrides ?? []) as { employeeCode: string; days: number; reason?: string; by?: string; at?: Date }[]
   };
 }

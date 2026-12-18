@@ -11,6 +11,12 @@ import { PayrollStatusModel } from "../models/payroll-status.model.js";
 import { OnboardingModel } from "../models/onboarding.model.js";
 import { PayrollMonthModel, payrollMonthOf } from "../models/payroll-month.model.js";
 import { adminActor } from "../utils/approval-trail.js";
+import { LoanModel } from "../models/loan.model.js";
+import { ArrearModel } from "../models/arrear.model.js";
+import { SalaryStructureModel } from "../models/salary-structure.model.js";
+import { ReimbursementModel } from "../models/reimbursement.model.js";
+import { lopAutoMap, payrollNetOf, lwpDeductionOf } from "../utils/payroll-calc.js";
+import { serializeDocument } from "../utils/serialize.js";
 import { audit } from "../utils/audit.js";
 
 export const payrollOverviewRouter = Router();
@@ -73,7 +79,7 @@ payrollOverviewRouter.get(
     const codes = runs.map((r) => r.employeeCode);
     const ob = codes.length ? ((await OnboardingModel.find({ tenantSlug, employeeCode: { $in: codes } }, { employeeCode: 1, bank: 1 }).lean()) as any[]) : [];
     const hasBank = new Set(ob.filter((o) => String(o.bank?.accountNumber ?? "").trim()).map((o) => o.employeeCode));
-    const unpaid = runs.filter((r) => r.status !== "LOCKED");
+    const unpaid = runs.filter((r: any) => !r.paidAt);
 
     const noPtState = [...new Set(active.filter((e) => !String(e.state ?? "").trim()).map((e) => String(e.territory || "—")))].sort();
 
@@ -149,5 +155,270 @@ payrollOverviewRouter.delete(
     await PayrollMonthModel.updateOne({ tenantSlug, month }, { $pull: { stopSalary: { employeeCode: String(req.params.code) } } });
     await audit("PAYROLL_STOP_SALARY_REMOVED", "PayrollMonth", undefined, { tenantSlug, month, employeeCode: req.params.code });
     res.json({ data: await payrollMonthOf(tenantSlug, month) });
+  })
+);
+
+// ═════════ Dec 2026 -- Payroll Inputs / Verify / Payout pages ═════════
+async function people(tenantSlug: string, onlyActive = false) {
+  const rows = (await EmployeeModel.find({ tenantSlug, ...(onlyActive ? { status: "ACTIVE" } : {}) }, { employeeCode: 1, name: 1, designation: 1, territory: 1, state: 1, status: 1, joinDate: 1, codePending: 1 }).lean()) as any[];
+  return rows;
+}
+const monthOk = (m: unknown) => typeof m === "string" && MONTH.test(m);
+function needMonth(m: unknown) { if (!monthOk(m)) throw new HttpError(400, "month must be YYYY-MM"); return m as string; }
+const who2 = (e: any, code: string) => ({ employeeCode: code, name: e?.name ?? code, designation: e?.designation ?? "", territory: e?.territory ?? "" });
+
+// ---- Employee LOP Days ----
+payrollOverviewRouter.get(
+  "/lop-days",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month);
+    const pm = await payrollMonthOf(tenantSlug, month);
+    const stopped = new Set(pm.stopSalary.map((s) => s.employeeCode));
+    const emps = (await people(tenantSlug, true)).filter((e) => !e.codePending);
+    const runs = (await PayrollRunModel.find({ tenantSlug, month }, { employeeCode: 1, lwpDays: 1, lwpDeduction: 1, status: 1, workingDays: 1 }).lean()) as any[];
+    const runBy = new Map(runs.map((r) => [r.employeeCode, r]));
+    const auto = await lopAutoMap(tenantSlug, emps, month);
+    const ov = new Map(pm.lopOverrides.map((o) => [o.employeeCode, o]));
+    const rows = emps.sort((a, b) => String(a.name).localeCompare(String(b.name))).map((e) => {
+      const a = auto.get(e.employeeCode)!; const o: any = ov.get(e.employeeCode); const r: any = runBy.get(e.employeeCode);
+      return {
+        ...who2(e, e.employeeCode), ...a,
+        override: o ? { days: Number(o.days) || 0, reason: o.reason ?? "", by: o.by ?? "" } : null,
+        final: o ? Number(o.days) || 0 : a.auto,
+        stopped: stopped.has(e.employeeCode),
+        run: r ? { lwpDays: r.lwpDays ?? 0, lwpDeduction: r.lwpDeduction ?? 0, status: r.status, workingDays: r.workingDays } : null
+      };
+    });
+    res.json({ data: { month, locked: pm.payrollLocked || pm.inputsLocked, rows } });
+  })
+);
+payrollOverviewRouter.put(
+  "/lop-days/:month",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.params.month);
+    const body = z.object({ employeeCode: z.string().min(1), days: z.number().min(0).max(31).nullable(), reason: z.string().optional() }).parse(req.body);
+    const pm = await payrollMonthOf(tenantSlug, month);
+    if (pm.payrollLocked || pm.inputsLocked) throw new HttpError(400, "Payroll for this month is locked");
+    const row = await PayrollRunModel.findOne({ tenantSlug, month, employeeCode: body.employeeCode });
+    if (row && row.status !== "DRAFT") throw new HttpError(400, "This employee's payroll for the month is already approved / locked");
+    const actor = await adminActor(req);
+    await PayrollMonthModel.updateOne({ tenantSlug, month }, { $setOnInsert: { tenantSlug, month } }, { upsert: true });
+    await PayrollMonthModel.updateOne({ tenantSlug, month }, { $pull: { lopOverrides: { employeeCode: body.employeeCode } } });
+    if (body.days !== null) await PayrollMonthModel.updateOne({ tenantSlug, month }, { $push: { lopOverrides: { employeeCode: body.employeeCode, days: body.days, reason: body.reason ?? "", by: actor.name, at: new Date() } } });
+    // update the draft row straight away
+    if (row) {
+      const emp = (await EmployeeModel.findOne({ tenantSlug, employeeCode: body.employeeCode }).lean()) as any;
+      const days = body.days !== null ? body.days : (await lopAutoMap(tenantSlug, [emp ?? { employeeCode: body.employeeCode }], month)).get(body.employeeCode)?.auto ?? 0;
+      row.lwpDays = days; row.lwpDeduction = lwpDeductionOf(row, days); row.netPay = payrollNetOf(row);
+      await row.save();
+    }
+    await audit("PAYROLL_LOP_DAYS_SET", "PayrollMonth", undefined, { tenantSlug, month, employeeCode: body.employeeCode, days: body.days, by: actor.name });
+    res.json({ data: { ok: true } });
+  })
+);
+
+// ---- Loans (list with names / close / change EMI) ----
+payrollOverviewRouter.get(
+  "/loans",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const [loans, emps] = await Promise.all([LoanModel.find({ tenantSlug }).sort({ createdAt: -1 }).lean(), people(tenantSlug)]);
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    const paid = await PayrollRunModel.aggregate([{ $match: { tenantSlug, loanId: { $in: loans.map((l) => l._id) } } }, { $group: { _id: "$loanId", n: { $sum: 1 }, amt: { $sum: "$loanDeduction" } } }]);
+    const paidBy = new Map(paid.map((p: any) => [String(p._id), p]));
+    res.json({ data: loans.map((l: any) => ({ ...serializeDocument(l), ...who2(by.get(l.employeeCode), l.employeeCode), emisPaid: (paidBy.get(String(l._id)) as any)?.n ?? 0, amountPaid: (paidBy.get(String(l._id)) as any)?.amt ?? 0 })) });
+  })
+);
+payrollOverviewRouter.patch(
+  "/loans/:id",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({ emiAmount: z.number().positive().optional(), status: z.enum(["ACTIVE", "CLOSED"]).optional(), reason: z.string().optional() }).parse(req.body);
+    const loan = await LoanModel.findOne({ _id: req.params.id, tenantSlug });
+    if (!loan) throw new HttpError(404, "Loan not found");
+    if (body.emiAmount !== undefined) loan.emiAmount = body.emiAmount;
+    if (body.reason !== undefined) loan.reason = body.reason;
+    if (body.status) loan.status = body.status;
+    await loan.save();
+    await audit("LOAN_UPDATED", "Loan", String(loan._id), { tenantSlug, ...body });
+    res.json({ data: serializeDocument(loan) });
+  })
+);
+
+// ---- Arrears (list with names / delete pending) ----
+payrollOverviewRouter.get(
+  "/arrears",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const q: Record<string, unknown> = { tenantSlug };
+    if (monthOk(req.query.month)) q.month = req.query.month;
+    const [rows, emps] = await Promise.all([ArrearModel.find(q).sort({ createdAt: -1 }).lean(), people(tenantSlug)]);
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    res.json({ data: rows.map((r: any) => ({ ...serializeDocument(r), ...who2(by.get(r.employeeCode), r.employeeCode) })) });
+  })
+);
+payrollOverviewRouter.delete(
+  "/arrears/:id",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const row = await ArrearModel.findOne({ _id: req.params.id, tenantSlug });
+    if (!row) throw new HttpError(404, "Arrear not found");
+    if (row.status !== "PENDING") throw new HttpError(400, "This arrear is already paid in payroll");
+    await row.deleteOne();
+    await audit("ARREAR_DELETED", "Arrear", String(req.params.id), { tenantSlug });
+    res.json({ data: { ok: true } });
+  })
+);
+
+// ---- Reimbursement ----
+payrollOverviewRouter.get(
+  "/reimbursements",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const q: Record<string, unknown> = { tenantSlug };
+    if (monthOk(req.query.month)) q.month = req.query.month;
+    const [rows, emps] = await Promise.all([ReimbursementModel.find(q).sort({ createdAt: -1 }).lean(), people(tenantSlug)]);
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    res.json({ data: rows.map((r: any) => ({ ...serializeDocument(r), ...who2(by.get(r.employeeCode), r.employeeCode) })) });
+  })
+);
+payrollOverviewRouter.post(
+  "/reimbursements",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({ employeeCode: z.string().min(1), month: z.string().regex(MONTH), category: z.string().min(1), amount: z.number().positive(), note: z.string().optional() }).parse(req.body);
+    const emp = await EmployeeModel.findOne({ tenantSlug, employeeCode: body.employeeCode }).lean();
+    if (!emp) throw new HttpError(404, "Employee not found");
+    const actor = await adminActor(req);
+    const row = await ReimbursementModel.create({ ...body, tenantSlug, status: "APPROVED", createdBy: actor.name });
+    await audit("REIMBURSEMENT_CREATED", "Reimbursement", String(row._id), { tenantSlug, employeeCode: body.employeeCode, month: body.month, amount: body.amount });
+    res.status(201).json({ data: serializeDocument(row) });
+  })
+);
+payrollOverviewRouter.delete(
+  "/reimbursements/:id",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const row = await ReimbursementModel.findOne({ _id: req.params.id, tenantSlug });
+    if (!row) throw new HttpError(404, "Reimbursement not found");
+    if (row.status !== "APPROVED") throw new HttpError(400, "Already paid in payroll");
+    await row.deleteOne();
+    res.json({ data: { ok: true } });
+  })
+);
+
+// ---- Salary Revisions ----
+payrollOverviewRouter.get(
+  "/revisions",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const [structs, emps] = await Promise.all([SalaryStructureModel.find({ tenantSlug, status: "ACTIVE" }).sort({ effectiveFrom: -1, createdAt: -1 }).lean(), people(tenantSlug, true)]);
+    const byCode = new Map<string, any[]>();
+    for (const s of structs as any[]) byCode.set(s.employeeCode, [...(byCode.get(s.employeeCode) ?? []), s]);
+    const now = new Date();
+    const rows = emps.filter((e) => !e.codePending).sort((a, b) => String(a.name).localeCompare(String(b.name))).map((e) => {
+      const list = (byCode.get(e.employeeCode) ?? []).map((s: any) => ({ id: String(s._id), ctc: s.ctc, basicPercent: s.basicPercent, hraPercent: s.hraPercent, allowancePercent: s.allowancePercent, effectiveFrom: s.effectiveFrom }));
+      const current = list.find((s) => new Date(s.effectiveFrom) <= now) ?? null;
+      const upcoming = list.filter((s) => new Date(s.effectiveFrom) > now);
+      const previous = current ? list.filter((s) => new Date(s.effectiveFrom) < new Date(current.effectiveFrom))[0] ?? null : null;
+      return { ...who2(e, e.employeeCode), joinDate: e.joinDate ?? null, current, previous, upcoming, history: list };
+    });
+    res.json({ data: rows });
+  })
+);
+
+// ---- Income Tax (TDS) - month + financial-year-to-date ----
+payrollOverviewRouter.get(
+  "/income-tax",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month);
+    const [y, m] = month.split("-").map(Number);
+    const fyStart = ym(m >= 4 ? y : y - 1, 4);
+    const [runs, emps] = await Promise.all([PayrollRunModel.find({ tenantSlug, month: { $gte: fyStart, $lte: month } }).lean(), people(tenantSlug)]);
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    const ytd = new Map<string, { gross: number; tax: number; months: number }>();
+    for (const r of runs as any[]) { const c = ytd.get(r.employeeCode) ?? { gross: 0, tax: 0, months: 0 }; c.gross += grossOf(r); c.tax += n(r.estimatedTax); c.months++; ytd.set(r.employeeCode, c); }
+    const rows = (runs as any[]).filter((r) => r.month === month).map((r) => ({
+      id: String(r._id), status: r.status, ...who2(by.get(r.employeeCode), r.employeeCode),
+      monthGross: grossOf(r), monthTax: n(r.estimatedTax), ytdGross: ytd.get(r.employeeCode)!.gross, ytdTax: ytd.get(r.employeeCode)!.tax, months: ytd.get(r.employeeCode)!.months
+    })).sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ data: { month, fyStart, rows } });
+  })
+);
+
+// ---- Release Salary: every Stop Salary entry, all months ----
+payrollOverviewRouter.get(
+  "/stopped",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const [docs, emps] = await Promise.all([PayrollMonthModel.find({ tenantSlug, "stopSalary.0": { $exists: true } }).sort({ month: -1 }).lean(), people(tenantSlug)]);
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    const rows = (docs as any[]).flatMap((d) => (d.stopSalary ?? []).map((s: any) => ({ month: d.month, monthLocked: Boolean(d.payrollLocked || d.inputsLocked), ...who2(by.get(s.employeeCode), s.employeeCode), reason: s.reason ?? "", by: s.by ?? "", at: s.at ?? null })));
+    res.json({ data: rows });
+  })
+);
+
+// ---- Verify: Salary Register (+ previous month's net for the difference view) ----
+payrollOverviewRouter.get(
+  "/register",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month);
+    const [runs, prev, emps] = await Promise.all([PayrollRunModel.find({ tenantSlug, month }).lean(), PayrollRunModel.find({ tenantSlug, month: shift(month, -1) }, { employeeCode: 1, netPay: 1, grossEarnings: 1, arrears: 1, incentive: 1, otAmount: 1, lwpDays: 1 }).lean(), people(tenantSlug)]);
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    const prevBy = new Map((prev as any[]).map((p) => [p.employeeCode, p]));
+    const rows = (runs as any[]).map((r) => {
+      const p: any = prevBy.get(r.employeeCode);
+      return { ...serializeDocument(r), ...who2(by.get(r.employeeCode), r.employeeCode), state: by.get(r.employeeCode)?.state ?? "", gross: grossOf(r), prevNet: p ? n(p.netPay) : null, prevGross: p ? grossOf(p) : null, prevLwp: p ? n(p.lwpDays) : null };
+    }).sort((a: any, b: any) => a.name.localeCompare(b.name));
+    const curCodes = new Set(rows.map((r: any) => r.employeeCode));
+    const droppedOut = (prev as any[]).filter((p) => !curCodes.has(p.employeeCode)).map((p) => ({ ...who2(by.get(p.employeeCode), p.employeeCode), prevNet: n(p.netPay) }));
+    res.json({ data: { month, previousMonth: shift(month, -1), rows, droppedOut } });
+  })
+);
+
+// ---- Payout: bank details + mark paid ----
+payrollOverviewRouter.get(
+  "/payout",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month);
+    const runs = (await PayrollRunModel.find({ tenantSlug, month }).lean()) as any[];
+    const codes = runs.map((r) => r.employeeCode);
+    const [emps, ob] = await Promise.all([people(tenantSlug), OnboardingModel.find({ tenantSlug, employeeCode: { $in: codes } }, { employeeCode: 1, bank: 1 }).lean()]);
+    const by = new Map(emps.map((e) => [e.employeeCode, e]));
+    const bankBy = new Map((ob as any[]).map((o) => [o.employeeCode, o.bank ?? null]));
+    const rows = runs.map((r) => {
+      const b: any = bankBy.get(r.employeeCode);
+      const acct = String(b?.accountNumber ?? "").trim();
+      return {
+        id: String(r._id), ...who2(by.get(r.employeeCode), r.employeeCode), netPay: n(r.netPay), status: r.status,
+        paidAt: r.paidAt ?? null, payMode: r.payMode ?? null,
+        bank: acct ? { accountHolderName: b?.accountHolderName ?? "", accountNumber: acct, ifsc: b?.ifsc ?? "", bankName: b?.bankName ?? "" } : null
+      };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ data: { month, rows } });
+  })
+);
+payrollOverviewRouter.post(
+  "/payout/:month/mark",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.params.month);
+    const body = z.object({ ids: z.array(z.string()).min(1).max(2000), paid: z.boolean(), mode: z.enum(["BANK", "CASH"]).optional() }).parse(req.body);
+    const q = { tenantSlug, month, _id: { $in: body.ids } };
+    if (body.paid) {
+      const notLocked = await PayrollRunModel.countDocuments({ ...q, status: { $ne: "LOCKED" } });
+      if (notLocked) throw new HttpError(400, `${notLocked} row(s) are not locked yet. Lock the payroll in Payroll Overview before marking it paid.`);
+      await PayrollRunModel.updateMany(q, { $set: { paidAt: new Date(), payMode: body.mode ?? "BANK" } });
+    } else {
+      await PayrollRunModel.updateMany(q, { $set: { paidAt: null, payMode: null } });
+    }
+    const actor = await adminActor(req);
+    await audit("PAYROLL_PAYOUT_MARKED", "PayrollRun", undefined, { tenantSlug, month, count: body.ids.length, paid: body.paid, mode: body.mode, by: actor.name });
+    res.json({ data: { ok: true } });
   })
 );
