@@ -17,6 +17,7 @@ import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { ReimbursementModel } from "../models/reimbursement.model.js";
 import { lopAutoMap, payrollNetOf, lwpDeductionOf } from "../utils/payroll-calc.js";
 import { serializeDocument } from "../utils/serialize.js";
+import { FinalSettlementModel } from "../models/final-settlement.model.js";
 import { audit } from "../utils/audit.js";
 
 export const payrollOverviewRouter = Router();
@@ -81,6 +82,7 @@ payrollOverviewRouter.get(
     const hasBank = new Set(ob.filter((o) => String(o.bank?.accountNumber ?? "").trim()).map((o) => o.employeeCode));
     const unpaid = runs.filter((r: any) => !r.paidAt);
 
+    const settledFfs = (await FinalSettlementModel.find({ tenantSlug, status: "SETTLED", settlementMonth: month }).lean()) as any[];
     const noPtState = [...new Set(active.filter((e) => !String(e.state ?? "").trim()).map((e) => String(e.territory || "—")))].sort();
 
     res.json({
@@ -92,7 +94,7 @@ payrollOverviewRouter.get(
         payout: { netPay: net, grossPay: gross, deductions: gross - net, workDays: daysInMonth },
         employees: {
           total: runs.length || active.length, previous: prevCount, activeEmployees: active.length,
-          additions, separations, exclusions: settings.stopSalary.map((s) => ({ ...who(s.employeeCode), reason: s.reason ?? "" })), settlements: [] as unknown[]
+          additions, separations, exclusions: settings.stopSalary.map((s) => ({ ...who(s.employeeCode), reason: s.reason ?? "" })), settlements: settledFfs.map((f) => ({ ...who(f.employeeCode), netPay: n(f.netPayable), reason: "FFS settled" }))
         },
         negativeSalary: runs.filter((r) => n(r.netPay) < 0).map((r) => ({ ...who(r.employeeCode), netPay: n(r.netPay) })),
         holdPayout: (holds as any[]).map((h) => ({ ...who(h.employeeCode), reason: h.holdReason ?? "" })),
@@ -420,5 +422,70 @@ payrollOverviewRouter.post(
     const actor = await adminActor(req);
     await audit("PAYROLL_PAYOUT_MARKED", "PayrollRun", undefined, { tenantSlug, month, count: body.ids.length, paid: body.paid, mode: body.mode, by: actor.name });
     res.json({ data: { ok: true } });
+  })
+);
+
+// ---- FFS (Full & Final Settlement) ----
+const ffsLine = z.object({ label: z.string().min(1).max(120), amount: z.number(), note: z.string().max(300).optional() });
+payrollOverviewRouter.get(
+  "/ffs",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const rows = (await FinalSettlementModel.find({ tenantSlug }, { employeeCode: 1, status: 1, netPayable: 1, settlementMonth: 1, settledAt: 1 }).lean()) as any[];
+    res.json({ data: rows.map((r) => ({ employeeCode: r.employeeCode, status: r.status, netPayable: n(r.netPayable), settlementMonth: r.settlementMonth, settledAt: r.settledAt ?? null })) });
+  })
+);
+payrollOverviewRouter.get(
+  "/ffs/:code",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const row = await FinalSettlementModel.findOne({ tenantSlug, employeeCode: String(req.params.code) }).lean();
+    res.json({ data: row ? serializeDocument(row) : null });
+  })
+);
+payrollOverviewRouter.put(
+  "/ffs/:code",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.code);
+    const body = z.object({
+      settlementMonth: z.string().regex(MONTH), earnings: z.array(ffsLine).max(40), deductions: z.array(ffsLine).max(40),
+      notes: z.string().max(2000).optional(), closeLoans: z.boolean().optional()
+    }).parse(req.body);
+    const emp = (await EmployeeModel.findOne({ tenantSlug, employeeCode: code }).lean()) as any;
+    if (!emp) throw new HttpError(404, "Employee not found");
+    if (emp.status === "ACTIVE") throw new HttpError(400, "FFS is only for employees who have left. Mark the resignation first.");
+    const existing = await FinalSettlementModel.findOne({ tenantSlug, employeeCode: code }).lean();
+    if ((existing as any)?.status === "SETTLED") throw new HttpError(400, "This FFS is already settled. Re-open it first.");
+    const te = body.earnings.reduce((s, l) => s + l.amount, 0), td = body.deductions.reduce((s, l) => s + l.amount, 0);
+    const actor = await adminActor(req);
+    const row = await FinalSettlementModel.findOneAndUpdate({ tenantSlug, employeeCode: code }, {
+      $set: { ...body, lastWorkingDay: emp.leftDate ?? emp.deactivatedAt ?? null, totalEarnings: te, totalDeductions: td, netPayable: te - td, updatedBy: actor.name },
+      $setOnInsert: { tenantSlug, employeeCode: code, status: "DRAFT" }
+    }, { upsert: true, new: true }).lean();
+    await audit("FFS_SAVED", "FinalSettlement", String((row as any)?._id), { tenantSlug, employeeCode: code, net: te - td, by: actor.name });
+    res.json({ data: serializeDocument(row as any) });
+  })
+);
+payrollOverviewRouter.post(
+  "/ffs/:code/settle",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.code);
+    const { settle } = z.object({ settle: z.boolean() }).parse(req.body);
+    const row = await FinalSettlementModel.findOne({ tenantSlug, employeeCode: code });
+    if (!row) throw new HttpError(404, "Save the FFS first");
+    const actor = await adminActor(req);
+    if (settle) {
+      row.status = "SETTLED"; row.settledAt = new Date(); row.settledBy = actor.name;
+      // loan recovered in the FFS -> close the loan(s)
+      const loanLine = row.deductions.find((l: any) => /loan/i.test(l.label) && l.amount > 0);
+      if (row.closeLoans && loanLine) await LoanModel.updateMany({ tenantSlug, employeeCode: code, status: "ACTIVE" }, { $set: { status: "CLOSED", remainingBalance: 0 } });
+    } else {
+      row.status = "DRAFT"; row.settledAt = null; row.settledBy = null;
+    }
+    await row.save();
+    await audit(settle ? "FFS_SETTLED" : "FFS_REOPENED", "FinalSettlement", String(row._id), { tenantSlug, employeeCode: code, net: row.netPayable, by: actor.name });
+    res.json({ data: serializeDocument(row) });
   })
 );

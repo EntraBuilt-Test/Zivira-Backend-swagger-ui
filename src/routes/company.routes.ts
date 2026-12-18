@@ -4251,20 +4251,21 @@ companyRouter.get(
 const professionalTaxSlabInput = z.object({
   minGross: z.number().min(0),
   maxGross: z.number().min(0).nullable(),
-  amount: z.number().min(0)
+  amount: z.number().min(0),
+  februaryAmount: z.number().min(0).nullable().optional()
 });
 
 const statutoryRuleSchema = z.object({
   pfEnabled: z.boolean().default(true),
   pfEmployeeRate: z.number().min(0).max(100).default(12),
   pfEmployerRate: z.number().min(0).max(100).default(12),
-  pfWageCeiling: z.number().min(0).default(15000),
+  pfWageCeiling: z.number().min(0).default(0),
   ptEnabled: z.boolean().default(true),
   ptSlabs: z.array(professionalTaxSlabInput).default([]),
-  esiEnabled: z.boolean().default(false),
+  esiEnabled: z.boolean().default(true),
   esiEmployeeRate: z.number().min(0).max(100).default(0.75),
   esiEmployerRate: z.number().min(0).max(100).default(3.25),
-  esiWageCeiling: z.number().min(0).default(21000),
+  esiWageCeiling: z.number().min(0).default(20999),
   otEnabled: z.boolean().default(true),
   standardShiftHours: z.number().min(1).max(24).default(9),
   otRatePerHour: z.number().min(0).default(0)
@@ -4293,16 +4294,20 @@ companyRouter.put(
 // contains grossEarnings (maxGross === null means "no upper bound").
 // ESI (when enabled) only applies to employees whose gross is at/below
 // the ESI wage ceiling — above it they are simply not ESI-eligible.
-function computeStatutoryDeductions(rule: any, basic: number, grossEarnings: number) {
-  const pfEmployee = rule.pfEnabled ? Math.round((Math.min(basic, rule.pfWageCeiling) * rule.pfEmployeeRate) / 100) : 0;
-  const pfEmployer = rule.pfEnabled ? Math.round((Math.min(basic, rule.pfWageCeiling) * rule.pfEmployerRate) / 100) : 0;
+// Dec 2026 (HR): PF = 12% of Basic (wage ceiling 0 = no ceiling); ESI 0.75% only when gross is up to 20,999;
+// PT from the slab, with the slab's February amount in February (200 a month, 300 in February).
+function computeStatutoryDeductions(rule: any, basic: number, grossEarnings: number, month?: string) {
+  const pfWage = Number(rule.pfWageCeiling) > 0 ? Math.min(basic, rule.pfWageCeiling) : basic;
+  const pfEmployee = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployeeRate) / 100) : 0;
+  const pfEmployer = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployerRate) / 100) : 0;
 
   let professionalTax = 0;
   if (rule.ptEnabled) {
     const slab = (rule.ptSlabs as any[]).find(
       (s) => grossEarnings >= s.minGross && (s.maxGross === null || s.maxGross === undefined || grossEarnings <= s.maxGross)
     );
-    professionalTax = slab ? slab.amount : 0;
+    const isFeb = typeof month === "string" && month.slice(5, 7) === "02";
+    professionalTax = slab ? (isFeb && slab.februaryAmount !== null && slab.februaryAmount !== undefined ? slab.februaryAmount : slab.amount) : 0;
   }
 
   let esiEmployee = 0;
@@ -4501,6 +4506,7 @@ companyRouter.post(
     const lopFor = (code: string) => (lopOverride.has(code) ? lopOverride.get(code)! : lopAuto.get(code)?.auto ?? 0);
     const [py, pmo] = month.split("-").map(Number);
     const monthEnd = new Date(Date.UTC(py, pmo, 1));
+    const ruleNow = await getActiveStatutoryRule(tenantSlug);
 
     for (const employee of employees) {
       const existing = await PayrollRunModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, month });
@@ -4515,6 +4521,11 @@ companyRouter.post(
           if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s, a) => s + a.amount, 0); changed = true; }
           const newReimb = await ReimbursementModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "APPROVED" });
           if (newReimb.length) { (existing as any).reimbursement = ((existing as any).reimbursement ?? 0) + newReimb.reduce((s, a) => s + a.amount, 0); changed = true; }
+          // PF / ESI / PT with the current Payroll Settings rules
+          const st = computeStatutoryDeductions(ruleNow, existing.basic, existing.grossEarnings, month);
+          for (const k of ["pfEmployee", "pfEmployer", "professionalTax", "esiEmployee", "esiEmployer"] as const) {
+            if ((existing as any)[k] !== st[k]) { (existing as any)[k] = st[k]; changed = true; }
+          }
           if (changed) {
             existing.netPay = payrollNetOf(existing);
             await existing.save();
@@ -4559,7 +4570,7 @@ companyRouter.post(
       // computed from whichever StatutoryRule is ACTIVE for the tenant
       // right now, baked into this row so it never silently changes later.
       const rule = await getActiveStatutoryRule(tenantSlug);
-      const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, basic, grossEarnings);
+      const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, basic, grossEarnings, month);
       const { otHours, otAmount } = await computeOvertimeForMonth(tenantSlug, employee.employeeCode, month, rule, basic, workingDays);
 
       const netPay = payrollNetOf({ grossEarnings, lwpDeduction, loanDeduction, arrears, pfEmployee, professionalTax, esiEmployee, otAmount, reimbursement });

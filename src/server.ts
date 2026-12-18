@@ -24,6 +24,7 @@ import { runRound41Upgrade } from "./migrations/round41-upgrade.js";
 import { runDataCorrections } from "./seed/fix-data-corrections.js";
 import { repairReportingManagers } from "./utils/reporting-manager.js";
 import { migrateLegacyDefaultPasswords, migrateOfficeStaff, DEFAULT_EMPLOYEE_PASSWORD } from "./utils/credentials.js";
+import { applyDec2026PayrollRules } from "./utils/payroll-rules-migration.js";
 
 const app = express();
 
@@ -117,6 +118,12 @@ function startBackground() {
       .then((n) => console.log(`Office staff: ${n} employee(s) set to HR portal Employee Login`))
       .catch((err) => console.error("Office staff setup failed (server is serving):", err));
   }, 20000);
+  // Payroll rules from HR (18 Dec 2026): PF 12% of Basic, ESI 0.75% up to 20,999, PT 200 (Feb 300). One time.
+  setTimeout(() => {
+    applyDec2026PayrollRules()
+      .then((n) => console.log(`Payroll rules update: ${n} rule set(s) updated`))
+      .catch((err) => console.error("Payroll rules update failed (server is serving):", err));
+  }, 25000);
   startDcrLockJob();
   startAutoApproveJob();
   startManagerDigestJob();
