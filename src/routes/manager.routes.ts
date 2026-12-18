@@ -508,6 +508,12 @@ managerRouter.get("/leave-entitlement", asyncHandler(async (req, res) => {
 }));
 
 // GET /manager/dashboard
+// Dec 2026 -- checked by the Manager app right after login: only managers (or people with a team) may use it.
+managerRouter.get("/access", asyncHandler(async (req, res) => {
+  const emp = await getManagerProfile(req.auth!.sub);
+  res.json({ data: { ok: true, employeeCode: emp.employeeCode, name: emp.name, designation: emp.designation } });
+}));
+
 managerRouter.get("/dashboard", asyncHandler(async (req, res) => {
   const mgr = await getManagerProfile(req.auth!.sub);
   const today = new Date(); today.setHours(0, 0, 0, 0);
