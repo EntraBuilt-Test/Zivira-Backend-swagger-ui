@@ -49,6 +49,7 @@ import { UnlistedDoctorModel } from "../models/unlisted-doctor.model.js";
 import { CompanyBranchModel } from "../models/company-branch.model.js";
 import { TourPlanModel } from "../models/tour-plan.model.js";
 import { renameEmployeeCode } from "../utils/manager-stubs.js";
+import { changeEmployeeCode } from "../utils/change-employee-code.js";
 import { resolveTeam, getDirectReports, findVacantManagerCodes, isManagerRole, getAllDescendants, getUpwardChain, getAllManagers } from "../utils/org-hierarchy.js";
 import { computeWorkHygiene, computeClassWiseView, buildDcrDump, dumpToCsv, DUMP_HEADERS, computeMissedCallListed, computeMissedCallDetailed, listDoctorsForForce, computeSingleDoctor, computeRepVsManager, computeReviewReport, computeAssessment } from "../utils/mis-reports-2-compute.js";
 import XLSX from "xlsx";
@@ -540,6 +541,21 @@ companyRouter.get(
         }
       }
     });
+  })
+);
+
+// Dec 2026 -- HR Options > Change Employee Code (dryRun first shows what will change).
+companyRouter.post(
+  "/employees/:employeeCode/change-code",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({ newCode: z.string().min(2).max(20), dryRun: z.boolean().optional() }).parse(req.body);
+    let result;
+    try { result = await changeEmployeeCode(tenantSlug, String(req.params.employeeCode), body.newCode, { dryRun: body.dryRun }); }
+    catch (e) { throw new HttpError(400, e instanceof Error ? e.message : "Could not change the code"); }
+    if (!body.dryRun) await audit("EMPLOYEE_CODE_CHANGED", "Employee", undefined, { tenantSlug, from: result.employee.oldCode, to: result.employee.newCode, total: result.total, counts: result.counts });
+    res.json({ data: result });
   })
 );
 
