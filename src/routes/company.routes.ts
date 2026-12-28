@@ -663,7 +663,7 @@ companyRouter.get(
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
     const [employees, vacancies] = await Promise.all([
-      EmployeeModel.find({ tenantSlug, status: "ACTIVE" }).select("employeeCode name designation division territory state role reportingManager reportingManagerSince employmentStatus joinDate").lean(),
+      EmployeeModel.find({ tenantSlug, status: "ACTIVE" }).select("employeeCode name designation division territory state role reportingManager reportingManagerSince employmentStatus joinDate vacantPostId").lean(),
       OrgVacancyModel.find({ tenantSlug }).sort({ createdAt: 1 }).lean()
     ]);
     res.json({ data: { employees: (employees as any[]).map(serializeDocument), vacancies: (vacancies as any[]).map(serializeDocument) } });
@@ -692,14 +692,37 @@ companyRouter.post(
 // VACANT posts: add / change / remove (HR).
 const vacancySchema = z.object({
   designation: z.string().trim().min(1), division: z.string().trim().optional().default(""), hq: z.string().trim().optional().default(""),
-  state: z.string().trim().optional().default(""), managerCode: z.string().trim().optional().nullable(), note: z.string().trim().optional().default("")
+  state: z.string().trim().optional().default(""), managerCode: z.string().trim().optional().nullable(), note: z.string().trim().optional().default(""),
+  parentVacancyId: z.string().trim().optional().nullable()
 });
+const codeVariants = (c: string | null | undefined) => (c ? [c, c.toUpperCase(), c.toLowerCase()] : [null, ""]);
+// The people under a VACANT post (and the vacant posts under it) report to the post's manager.
+// When that manager changes from `oldMgr` to `newMgr`, move them too (only those still on oldMgr).
+async function cascadeVacancyManager(tenantSlug: string, vacId: string, oldMgr: string | null, newMgr: string | null, depth = 0): Promise<{ people: number; posts: number }> {
+  if (depth > 10) return { people: 0, posts: 0 };
+  const r = await EmployeeModel.updateMany({ tenantSlug, vacantPostId: vacId, reportingManager: { $in: codeVariants(oldMgr) } }, { $set: { reportingManager: newMgr || null, reportingManagerSince: new Date() } });
+  const subs = (await OrgVacancyModel.find({ tenantSlug, parentVacancyId: vacId, managerCode: { $in: codeVariants(oldMgr) } }).select("_id").lean()) as any[];
+  let people = r.modifiedCount, posts = subs.length;
+  if (subs.length) await OrgVacancyModel.updateMany({ _id: { $in: subs.map((x) => x._id) } }, { $set: { managerCode: newMgr || null } });
+  for (const sv of subs) { const c = await cascadeVacancyManager(tenantSlug, String(sv._id), oldMgr, newMgr, depth + 1); people += c.people; posts += c.posts; }
+  return { people, posts };
+}
+async function checkParentVacancy(tenantSlug: string, vacId: string | null, parentId: string | null | undefined, managerCode: string | null) {
+  if (!parentId) return;
+  if (!mongoose.isValidObjectId(parentId)) throw new HttpError(400, "That vacant post was not found.");
+  let cur: any = await OrgVacancyModel.findOne({ _id: parentId, tenantSlug }).lean();
+  if (!cur) throw new HttpError(400, "That vacant post was not found.");
+  if (String(cur.managerCode || "").toUpperCase() !== String(managerCode || "").toUpperCase()) throw new HttpError(400, "The vacant post above must report to the same manager.");
+  let steps = 0;
+  while (cur && steps < 20) { if (vacId && String(cur._id) === vacId) throw new HttpError(400, "A vacant post cannot sit under itself."); cur = cur.parentVacancyId ? await OrgVacancyModel.findOne({ _id: cur.parentVacancyId, tenantSlug }).lean() : null; steps++; }
+}
 companyRouter.post(
   "/org-vacancies",
   hrOnly,
   asyncHandler(async (req, res) => {
     const body = vacancySchema.parse(req.body);
-    const row = await OrgVacancyModel.create({ ...body, designation: body.designation.toUpperCase(), tenantSlug: req.auth!.tenantSlug! });
+    await checkParentVacancy(req.auth!.tenantSlug!, null, body.parentVacancyId, body.managerCode ?? null);
+    const row = await OrgVacancyModel.create({ ...body, parentVacancyId: body.parentVacancyId || null, designation: body.designation.toUpperCase(), tenantSlug: req.auth!.tenantSlug! });
     res.status(201).json({ data: serializeDocument(row) });
   })
 );
@@ -708,10 +731,19 @@ companyRouter.patch(
   hrOnly,
   asyncHandler(async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Post not found");
+    const tenantSlug = req.auth!.tenantSlug!;
     const body = vacancySchema.partial().parse(req.body);
     if (body.designation) body.designation = body.designation.toUpperCase();
-    const row = await OrgVacancyModel.findOneAndUpdate({ _id: req.params.id, tenantSlug: req.auth!.tenantSlug! }, { $set: body }, { new: true });
+    const before = (await OrgVacancyModel.findOne({ _id: req.params.id, tenantSlug }).lean()) as any;
+    if (!before) throw new HttpError(404, "Post not found");
+    const mgrAfter = body.managerCode !== undefined ? (body.managerCode || null) : (before.managerCode || null);
+    const mgrChanged = String(before.managerCode || "").toUpperCase() !== String(mgrAfter || "").toUpperCase();
+    // moving the post to another manager takes it out from under a vacant post above (unless a new one is given)
+    if (mgrChanged && body.parentVacancyId === undefined) body.parentVacancyId = null;
+    if (body.parentVacancyId) await checkParentVacancy(tenantSlug, String(before._id), body.parentVacancyId, mgrAfter);
+    const row = await OrgVacancyModel.findOneAndUpdate({ _id: req.params.id, tenantSlug }, { $set: { ...body, ...(body.parentVacancyId !== undefined ? { parentVacancyId: body.parentVacancyId || null } : {}) } }, { new: true });
     if (!row) throw new HttpError(404, "Post not found");
+    if (mgrChanged) await cascadeVacancyManager(tenantSlug, String(before._id), before.managerCode || null, mgrAfter);
     res.json({ data: serializeDocument(row) });
   })
 );
@@ -720,8 +752,73 @@ companyRouter.delete(
   hrOnly,
   asyncHandler(async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Post not found");
-    await OrgVacancyModel.deleteOne({ _id: req.params.id, tenantSlug: req.auth!.tenantSlug! });
+    const tenantSlug = req.auth!.tenantSlug!;
+    // people under it stay with the post's manager; vacant posts under it move up to the same manager
+    await EmployeeModel.updateMany({ tenantSlug, vacantPostId: req.params.id }, { $set: { vacantPostId: null } });
+    await OrgVacancyModel.updateMany({ tenantSlug, parentVacancyId: req.params.id }, { $set: { parentVacancyId: null } });
+    await OrgVacancyModel.deleteOne({ _id: req.params.id, tenantSlug });
     res.json({ data: { ok: true } });
+  })
+);
+
+// Who sits under a VACANT post: only people who report to the post's manager can be put under it.
+companyRouter.put(
+  "/org-vacancies/:id/members",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Post not found");
+    const body = z.object({ codes: z.array(z.string().trim().min(1)).max(500) }).parse(req.body);
+    const v = (await OrgVacancyModel.findOne({ _id: req.params.id, tenantSlug }).lean()) as any;
+    if (!v) throw new HttpError(404, "Post not found");
+    const codes = Array.from(new Set(body.codes.map((c) => c.toUpperCase())));
+    const emps = (await EmployeeModel.find({ tenantSlug, status: "ACTIVE", employeeCode: { $in: codes.flatMap((c) => [c, c.toLowerCase()]) } }).select("employeeCode name reportingManager").lean()) as any[];
+    const found = new Map(emps.map((e) => [String(e.employeeCode).toUpperCase(), e]));
+    const mgr = String(v.managerCode || "").toUpperCase();
+    const bad = codes.filter((c) => !found.has(c) || String(found.get(c).reportingManager || "").toUpperCase() !== mgr);
+    if (bad.length) throw new HttpError(400, `Only people who report to the post's manager can sit under it: ${bad.join(", ")}`);
+    const real = emps.map((e) => e.employeeCode);
+    await EmployeeModel.updateMany({ tenantSlug, vacantPostId: String(v._id), employeeCode: { $nin: real } }, { $set: { vacantPostId: null } });
+    const r = real.length ? await EmployeeModel.updateMany({ tenantSlug, employeeCode: { $in: real } }, { $set: { vacantPostId: String(v._id) } }) : { modifiedCount: 0 };
+    await audit("ORG_VACANCY_MEMBERS", "OrgVacancy", String(v._id), { tenantSlug, codes: real });
+    res.json({ data: { members: real.length, changed: r.modifiedCount } });
+  })
+);
+
+// Fill a VACANT post with an employee: the person goes into the post (reports to the post's manager) and
+// everyone under the post (people and vacant posts) now reports to them. The vacant card is removed.
+companyRouter.post(
+  "/org-vacancies/:id/fill",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    if (!mongoose.isValidObjectId(req.params.id)) throw new HttpError(404, "Post not found");
+    const body = z.object({ employeeCode: z.string().trim().min(1) }).parse(req.body);
+    const v = (await OrgVacancyModel.findOne({ _id: req.params.id, tenantSlug }).lean()) as any;
+    if (!v) throw new HttpError(404, "Post not found");
+    const p = (await EmployeeModel.findOne({ tenantSlug, status: "ACTIVE", employeeCode: { $in: [body.employeeCode, body.employeeCode.toUpperCase()] } }).lean()) as any;
+    if (!p) throw new HttpError(404, "Employee not found (must be active - add the new joiner first).");
+    const mgr: string | null = v.managerCode || null;
+    if (mgr && String(mgr).toUpperCase() === String(p.employeeCode).toUpperCase()) throw new HttpError(400, "The post's own manager cannot fill it.");
+    if (mgr && (await managerLoop(tenantSlug, p.employeeCode, mgr))) throw new HttpError(400, `${p.name} is above this post in the chart - that would make a loop.`);
+    const vid = String(v._id);
+    const now = new Date();
+    // 1. the person takes the post
+    await EmployeeModel.updateOne({ _id: p._id }, { $set: { reportingManager: mgr, reportingManagerSince: now, vacantPostId: v.parentVacancyId || null } });
+    // 2. people under the post now report to the person
+    const moved = await EmployeeModel.updateMany({ tenantSlug, vacantPostId: vid, employeeCode: { $ne: p.employeeCode } }, { $set: { reportingManager: p.employeeCode, reportingManagerSince: now, vacantPostId: null } });
+    // 3. vacant posts under the post now report to the person (and everyone under them)
+    const subs = (await OrgVacancyModel.find({ tenantSlug, parentVacancyId: vid }).select("_id").lean()) as any[];
+    let people = moved.modifiedCount;
+    for (const sv of subs) {
+      await OrgVacancyModel.updateOne({ _id: sv._id }, { $set: { parentVacancyId: null } });
+      const c = await cascadeVacancyManager(tenantSlug, String(sv._id), mgr, p.employeeCode);
+      await OrgVacancyModel.updateOne({ _id: sv._id }, { $set: { managerCode: p.employeeCode } });
+      people += c.people;
+    }
+    await OrgVacancyModel.deleteOne({ _id: v._id });
+    await audit("ORG_VACANCY_FILLED", "OrgVacancy", vid, { tenantSlug, employeeCode: p.employeeCode, designation: v.designation, hq: v.hq, manager: mgr, moved: people, postsMoved: subs.length });
+    res.json({ data: { employeeCode: p.employeeCode, name: p.name, moved: people, postsMoved: subs.length } });
   })
 );
 

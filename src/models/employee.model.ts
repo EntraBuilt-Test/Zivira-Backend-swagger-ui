@@ -54,6 +54,9 @@ const employeeSchema = new Schema(
     officeStaff: { type: Boolean },
     // Dec 2026 -- date the current reporting manager took effect (greytHR "Effective Date").
     reportingManagerSince: { type: Date, default: null },
+    // Dec 2026 -- shown in the Organogram under this VACANT post (OrgVacancy _id). reportingManager stays the
+    // post's manager (the next manager up) until the post is filled.
+    vacantPostId: { type: String, default: null },
     replacesEmployeeCode: { type: String, trim: true, default: null },
     deactivatedAt: { type: Date, default: null },
     sfCode: { type: String, trim: true, default: null },

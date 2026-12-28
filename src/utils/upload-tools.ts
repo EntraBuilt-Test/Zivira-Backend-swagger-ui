@@ -964,12 +964,14 @@ const hrCtc: Tool = {
 // "NONE" (or "-") = top of the chart (no manager); empty = leave as it is.
 // Rows with Employee Code = VACANT are open posts (Designation, Division, HQ,
 // Manager Code); when the file has VACANT rows they replace all saved posts.
+// Optional "Post ID" (on VACANT rows) + "Under Vacant Post" (any row) puts a person or a vacant post
+// UNDER a vacant post on the chart; they still report to Manager Code (the next manager up) until it is filled.
 const hrReporting: Tool = {
   key: "hr-reporting", title: "HR Reporting Managers Upload", group: "Upload",
-  headers: ["Employee Code", "Manager Code", "Designation", "Division", "HQ", "Name in organogram", "Effective Date"],
+  headers: ["Employee Code", "Manager Code", "Designation", "Division", "HQ", "Name in organogram", "Effective Date", "Post ID", "Under Vacant Post"],
   required: ["Employee Code", "Manager Code"], dateHeaders: ["Effective Date"], templateSheet: "Reporting",
   aliases: A({ "Emp Code": "Employee Code", "Employeecode": "Employee Code", "Reporting Manager Code": "Manager Code", "L1 Reporting manager employeecode": "Manager Code" }),
-  note: "Employee Code + Manager Code. Manager Code NONE = top of the chart; empty = unchanged. Employee Code VACANT = open post (Designation, Division, HQ, Manager Code).",
+  note: "Employee Code + Manager Code. Manager Code NONE = top of the chart; empty = unchanged. Employee Code VACANT = open post (Designation, Division, HQ, Manager Code, optional Post ID). Under Vacant Post = Post ID of the vacant post the row sits under (Manager Code = that post's manager).",
   async load(tenant) { return loadEmployees(tenant); },
   check(g, ctx, rowNo) {
     const errors: Er[] = []; const warnings: string[] = [];
@@ -982,14 +984,14 @@ const hrReporting: Tool = {
     if (code === "VACANT") {
       const desig = g("Designation");
       if (!desig) errors.push({ field: "Designation", reason: "required for a VACANT post" });
-      return { errors, warnings, key: `vacant${rowNo}`, value: { vacant: true, designation: desig.toUpperCase(), division: g("Division") ? titleCase(g("Division")) : "", hq: g("HQ"), managerCode: mgr?.employeeCode || null } };
+      return { errors, warnings, key: `vacant${rowNo}`, value: { vacant: true, designation: desig.toUpperCase(), division: g("Division") ? titleCase(g("Division")) : "", hq: g("HQ"), managerCode: mgr?.employeeCode || null, postId: g("Post ID").replace(/\s+/g, "").toUpperCase(), under: g("Under Vacant Post").replace(/\s+/g, "").toUpperCase() } };
     }
     const emp = ctx.byCode.get(codeKey(code));
     if (!emp) errors.push({ field: "Employee Code", reason: `employee ${code} not found` });
     if (emp && mgr && codeKey(emp.employeeCode) === codeKey(mgr.employeeCode)) errors.push({ field: "Manager Code", reason: "an employee cannot report to themselves" });
     if (!mgrRaw) warnings.push(`${code}: Manager Code empty - manager left unchanged`);
     const since = dateField(g, "Effective Date", errors, false);
-    return { errors, warnings, key: codeKey(code), value: { vacant: false, code: emp?.employeeCode || code, mgr: clear ? "" : mgr?.employeeCode ?? null, since, prevMgr: emp?.reportingManager ? codeKey(emp.reportingManager) : "" } };
+    return { errors, warnings, key: codeKey(code), value: { vacant: false, code: emp?.employeeCode || code, mgr: clear ? "" : mgr?.employeeCode ?? null, since, prevMgr: emp?.reportingManager ? codeKey(emp.reportingManager) : "", curMgr: emp?.reportingManager || "", under: g("Under Vacant Post").replace(/\s+/g, "").toUpperCase() } };
   },
   async apply(tenant, items) {
     const warnings: { row: number; reason: string }[] = [];
@@ -1006,22 +1008,51 @@ const hrReporting: Tool = {
     }
     let inserted = 0, updated = 0; const outcomes: { row: number; outcome: "inserted" | "updated" }[] = [];
     const vacRows = items.filter((i) => i.value.vacant);
+    // Post ID -> { id, managerCode } of the vacant posts (from this file, or the saved ones when the file has none)
+    const posts = new Map<string, { id: string; mgr: string; code: string | null }>();
     if (vacRows.length) {
       const removed = await OrgVacancyModel.deleteMany({ tenantSlug: tenant });
+      await EmployeeModel.updateMany({ tenantSlug: tenant, vacantPostId: { $ne: null } }, { $set: { vacantPostId: null } });
+      const created: { it: any; id: string }[] = [];
       for (const it of vacRows) {
         const v = it.value;
-        await OrgVacancyModel.create({ tenantSlug: tenant, designation: v.designation, division: v.division, hq: v.hq, managerCode: v.managerCode });
+        const doc = await OrgVacancyModel.create({ tenantSlug: tenant, designation: v.designation, division: v.division, hq: v.hq, managerCode: v.managerCode, postId: v.postId || "" });
+        if (v.postId) { if (posts.has(v.postId)) warnings.push({ row: it.row, reason: `Post ID ${v.postId} is used twice - the first one is used for Under Vacant Post` }); else posts.set(v.postId, { id: String(doc._id), mgr: codeKey(v.managerCode || ""), code: v.managerCode || null }); }
+        created.push({ it, id: String(doc._id) });
         inserted++; outcomes.push({ row: it.row, outcome: "inserted" });
       }
+      for (const c of created) {
+        const u = c.it.value.under; if (!u) continue;
+        const parent = posts.get(u);
+        if (!parent) { warnings.push({ row: c.it.row, reason: `Under Vacant Post ${u} not found in this file - shown under the manager` }); continue; }
+        if (parent.id === c.id) continue;
+        if (parent.mgr !== codeKey(c.it.value.managerCode || "")) { warnings.push({ row: c.it.row, reason: `Under Vacant Post ${u}: its Manager Code must be the same as this row's - shown under the manager` }); continue; }
+        await OrgVacancyModel.updateOne({ _id: c.id }, { $set: { parentVacancyId: parent.id } });
+      }
       warnings.push({ row: 0, reason: `${vacRows.length} VACANT post(s) saved (replacing ${removed.deletedCount} saved before)` });
+    } else if (items.some((i) => i.value.under)) {
+      for (const v of (await OrgVacancyModel.find({ tenantSlug: tenant, postId: { $ne: "" } }).lean()) as any[]) posts.set(String(v.postId).toUpperCase(), { id: String(v._id), mgr: codeKey(v.managerCode || ""), code: v.managerCode || null });
     }
     for (const it of items) {
       const v = it.value; if (v.vacant) continue;
       if (loops.has(codeKey(v.code))) { errors.push({ row: it.row, field: "Manager Code", reason: "this would make a loop (the manager reports back to this employee)" }); continue; }
-      if (v.mgr === null) { updated++; outcomes.push({ row: it.row, outcome: "updated" }); continue; }
+      // Under Vacant Post: the row's manager must be that post's manager (empty Manager Code = use the post's manager)
+      let vacantPostId: string | null | undefined = vacRows.length ? null : undefined;
+      if (v.under) {
+        const post = posts.get(v.under);
+        if (!post) { errors.push({ row: it.row, field: "Under Vacant Post", reason: `vacant post ${v.under} not found (give it a Post ID on its VACANT row)` }); continue; }
+        const finalMgr = v.mgr === null ? codeKey(v.curMgr || "") : codeKey(v.mgr || "");
+        if (v.mgr !== null && finalMgr !== post.mgr) { errors.push({ row: it.row, field: "Manager Code", reason: `must be ${post.mgr || "empty"} - the manager of vacant post ${v.under}` }); continue; }
+        if (v.mgr === null && finalMgr !== post.mgr) v.mgr = post.code || "";
+        vacantPostId = post.id;
+      }
+      if (v.mgr === null) {
+        if (vacantPostId !== undefined) await EmployeeModel.updateOne({ tenantSlug: tenant, employeeCode: v.code }, { $set: { vacantPostId } });
+        updated++; outcomes.push({ row: it.row, outcome: "updated" }); continue;
+      }
       // Effective Date from the file; otherwise today when the manager really changes.
       const since = v.since ?? (codeKey(v.mgr || "") !== (v.prevMgr || "") ? new Date() : undefined);
-      await EmployeeModel.updateOne({ tenantSlug: tenant, employeeCode: v.code }, { $set: { reportingManager: v.mgr || null, ...(since !== undefined ? { reportingManagerSince: since } : {}) } });
+      await EmployeeModel.updateOne({ tenantSlug: tenant, employeeCode: v.code }, { $set: { reportingManager: v.mgr || null, ...(since !== undefined ? { reportingManagerSince: since } : {}), ...(vacantPostId !== undefined ? { vacantPostId } : {}) } });
       updated++; outcomes.push({ row: it.row, outcome: "updated" });
     }
     return { inserted, updated, errors, warnings, outcomes };

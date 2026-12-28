@@ -12,7 +12,11 @@ const orgVacancySchema = new Schema(
     hq: { type: String, trim: true, default: "" },
     state: { type: String, trim: true, default: "" },
     managerCode: { type: String, trim: true, default: null },    // the post reports to this employee
-    note: { type: String, trim: true, default: "" }
+    note: { type: String, trim: true, default: "" },
+    // Dec 2026 -- people can sit UNDER a vacant post (Employee.vacantPostId = this _id). They really report to
+    // managerCode (the next manager up) until someone fills the post; then they report to the new person.
+    postId: { type: String, trim: true, uppercase: true, default: "" },     // short label used in the upload file (e.g. V-JAIPUR-ABM)
+    parentVacancyId: { type: String, default: null }                     // a vacant post that sits under another vacant post
   },
   { timestamps: true }
 );
