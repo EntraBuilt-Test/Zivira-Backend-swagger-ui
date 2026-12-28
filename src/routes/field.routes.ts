@@ -454,6 +454,22 @@ fieldRouter.delete("/dcrs/:id", asyncHandler(async (req, res) => {
   res.json({ data: { deleted: true, id: dcrId } });
 }));
 
+// Dec 2026 -- a day with APPROVED leave is a leave day: no DCR / chemist call can be filed for it.
+// (A half-day leave - 0.5 day - does not block, the rep may work the other half.)
+async function assertNotOnLeave(tenantSlug: string, employeeCode: string, dateOnly: string) {
+  const dayStart = new Date(`${dateOnly}T00:00:00.000Z`);
+  const dayEnd = new Date(dayStart.getTime() + 86400000);
+  const leave = (await LeaveApplicationModel.findOne({
+    tenantSlug, employeeCode, status: "APPROVED", fromDate: { $lt: dayEnd }, toDate: { $gte: dayStart }
+  }).lean()) as any;
+  if (!leave) return;
+  const days = Number(leave.days) || 0;
+  const oneDay = new Date(leave.fromDate).toISOString().slice(0, 10) === new Date(leave.toDate).toISOString().slice(0, 10);
+  if (oneDay && days > 0 && days < 1) return;
+  const d = `${dateOnly.slice(8, 10)}-${dateOnly.slice(5, 7)}-${dateOnly.slice(0, 4)}`;
+  throw new HttpError(409, `You are on approved leave on ${d}${leave.leaveType ? ` (${leave.leaveType})` : ""}. A DCR cannot be submitted for a leave day. If you worked that day, ask your manager / HR to cancel the leave first.`);
+}
+
 fieldRouter.post("/dcrs", asyncHandler(async (req, res) => {
   const tenantSlug = req.auth!.tenantSlug!;
   const employee = await getFieldProfile(req.auth!.sub);
@@ -471,6 +487,7 @@ fieldRouter.post("/dcrs", asyncHandler(async (req, res) => {
       throw new HttpError(423, `DCR for ${visitDateOnly} is locked (delay window exceeded). Request a release from your manager/admin.`);
     }
   }
+  await assertNotOnLeave(tenantSlug, employee.employeeCode, visitDateOnly);
   const month = visitDateOnly.slice(0, 7);
 
   // ── PRD 12.2 — daily-uniqueness guard (app-layer; rejected visits excluded) ──
@@ -2310,6 +2327,7 @@ fieldRouter.post("/chemist-calls", asyncHandler(async (req, res) => {
   const chemist = await DealerModel.findOne({ _id: body.chemistId, tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE" });
   if (!chemist) throw new HttpError(404, "Chemist not found in your coverage");
   await assertDateNotLocked(tenantSlug, employee.employeeCode, dateOnly);
+  await assertNotOnLeave(tenantSlug, employee.employeeCode, dateOnly);
 
   const pobRows = body.pob.filter((r) => r.qty > 0);
   const shortExpiryRows = body.shortExpiry.filter((r) => r.qty > 0);
