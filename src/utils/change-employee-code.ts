@@ -33,11 +33,14 @@ export async function changeEmployeeCode(tenantSlug: string, oldCodeIn: string, 
   const cols = await db.listCollections({}, { nameOnly: true }).toArray();
   const counts: { collection: string; field: string; records: number }[] = [];
   const olds = Array.from(new Set([realOld, oldCode]));
-  for (const c of cols) {
-    const name = c.name;
-    if (name.startsWith("system.")) continue;
+  const scope = { $or: [{ tenantSlug }, { tenantSlug: { $exists: false } }] };
+  const anyField = { $or: [...CODE_FIELDS.map((f) => ({ [f]: { $in: olds } })), ...ARRAY_FIELDS.map((a) => ({ [`${a}.employeeCode`]: { $in: olds } }))] };
+  const names = cols.map((c) => c.name).filter((n) => !n.startsWith("system."));
+  // one quick "is there anything?" question per collection, 8 at a time; per-field work only where something matched
+  async function doCollection(name: string) {
     const coll = db.collection(name);
-    const scope = { $or: [{ tenantSlug }, { tenantSlug: { $exists: false } }] };
+    const hit = await coll.findOne({ $and: [anyField, scope] }, { projection: { _id: 1 } });
+    if (!hit) return;
     for (const f of CODE_FIELDS) {
       const q = { $and: [{ [f]: { $in: olds } }, scope] };
       const n = await coll.countDocuments(q);
@@ -53,6 +56,8 @@ export async function changeEmployeeCode(tenantSlug: string, oldCodeIn: string, 
       if (!opts.dryRun) await coll.updateMany(q, { $set: { [`${a}.$[x].employeeCode`]: newCode } }, { arrayFilters: [{ "x.employeeCode": { $in: olds } }] });
     }
   }
+  for (let i = 0; i < names.length; i += 8) await Promise.all(names.slice(i, i + 8).map(doCollection));
+  counts.sort((x, y) => x.collection.localeCompare(y.collection));
   // the login: username is the lower-case code
   const login = await UserModel.findOne({ $or: [{ username: realOld.toLowerCase() }, { tenantSlug, employeeCode: { $in: olds } }] }).select("_id username").lean() as any;
   if (login) {
