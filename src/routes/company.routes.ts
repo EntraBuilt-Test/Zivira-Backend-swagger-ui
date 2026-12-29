@@ -50,6 +50,7 @@ import { CompanyBranchModel } from "../models/company-branch.model.js";
 import { TourPlanModel } from "../models/tour-plan.model.js";
 import { renameEmployeeCode } from "../utils/manager-stubs.js";
 import { changeEmployeeCode } from "../utils/change-employee-code.js";
+import { findDummyEmployees, removeDummyEmployees } from "../utils/dummy-data.js";
 import { resolveTeam, getDirectReports, findVacantManagerCodes, isManagerRole, getAllDescendants, getUpwardChain, getAllManagers } from "../utils/org-hierarchy.js";
 import { computeWorkHygiene, computeClassWiseView, buildDcrDump, dumpToCsv, DUMP_HEADERS, computeMissedCallListed, computeMissedCallDetailed, listDoctorsForForce, computeSingleDoctor, computeRepVsManager, computeReviewReport, computeAssessment } from "../utils/mis-reports-2-compute.js";
 import XLSX from "xlsx";
@@ -644,6 +645,25 @@ companyRouter.patch(
     await d.save();
     await audit("DISPATCH_ISSUE_" + body.status, "Dispatch", String(d._id), { tenantSlug, code: item.code });
     res.json({ data: { ok: true } });
+  })
+);
+
+// ── HR Options > Remove Dummy Data (Dec 2026): demo/test employees (code not E0001 style) ──
+companyRouter.get(
+  "/dummy-data",
+  hrOnly,
+  asyncHandler(async (req, res) => { res.json({ data: await findDummyEmployees(req.auth!.tenantSlug!) }); })
+);
+companyRouter.post(
+  "/dummy-data/remove",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const body = z.object({ codes: z.array(z.string().trim().min(1)).min(1).max(500), confirm: z.literal("REMOVE") }).parse(req.body);
+    let out;
+    try { out = await removeDummyEmployees(tenantSlug, body.codes); } catch (e) { throw new HttpError(400, e instanceof Error ? e.message : "Unable to remove"); }
+    await audit("DUMMY_DATA_REMOVED", "Employee", out.codes.join(","), { tenantSlug, codes: out.codes, removed: out.removed, total: out.total });
+    res.json({ data: out });
   })
 );
 
