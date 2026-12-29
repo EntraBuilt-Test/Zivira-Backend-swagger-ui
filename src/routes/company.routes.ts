@@ -81,6 +81,7 @@ import { SurveyAnswerModel } from "../models/survey-answer.model.js";
 import { DispatchModel } from "../models/dispatch.model.js";
 import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
 import { OrgVacancyModel } from "../models/org-vacancy.model.js";
+import { EmployeeProfileModel, EMPLOYEE_PROFILE_SECTIONS, EMPLOYEE_PROFILE_LISTS } from "../models/employee-profile.model.js";
 import { DispatchIssuePhotoModel } from "../models/dispatch-issue-photo.model.js";
 import { CampaignVisitModel } from "../models/campaign-visit.model.js";
 import { enrichTourPlansWithNames } from "../utils/enrich-tour-plans.js";
@@ -643,6 +644,46 @@ companyRouter.patch(
     await d.save();
     await audit("DISPATCH_ISSUE_" + body.status, "Dispatch", String(d._id), { tenantSlug, code: item.code });
     res.json({ data: { ok: true } });
+  })
+);
+
+// ── Employee Profile tabs (HR, Dec 2026): Personal / Job / Pay & Benefits / Statutory ──
+// GET returns the saved profile plus what the employee filled in onboarding (used where HR saved nothing).
+companyRouter.get(
+  "/employees/:employeeCode/profile",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = req.params.employeeCode;
+    const codes = [code, code.toUpperCase(), code.toLowerCase()];
+    const [profile, onboarding] = await Promise.all([
+      EmployeeProfileModel.findOne({ tenantSlug, employeeCode: { $in: codes } }).lean(),
+      OnboardingModel.findOne({ tenantSlug, employeeCode: { $in: codes } }).select("personal address education experience bank statutory").lean()
+    ]);
+    const p: any = profile || {};
+    const data: Record<string, unknown> = {};
+    for (const k of EMPLOYEE_PROFILE_SECTIONS) data[k] = p[k] ?? (EMPLOYEE_PROFILE_LISTS.has(k) ? [] : {});
+    const o: any = onboarding || {};
+    res.json({ data: { profile: data, updatedAt: p.updatedAt ?? null, onboarding: { personal: o.personal ?? null, address: o.address ?? null, education: o.education ?? [], experience: o.experience ?? [], bank: o.bank ?? null, statutory: o.statutory ?? null } } });
+  })
+);
+companyRouter.put(
+  "/employees/:employeeCode/profile/:section",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const section = req.params.section as (typeof EMPLOYEE_PROFILE_SECTIONS)[number];
+    if (!(EMPLOYEE_PROFILE_SECTIONS as readonly string[]).includes(section)) throw new HttpError(400, "Unknown section");
+    const isList = EMPLOYEE_PROFILE_LISTS.has(section);
+    const body = z.object({ data: isList ? z.array(z.record(z.string(), z.unknown())).max(50) : z.record(z.string(), z.unknown()) }).parse(req.body);
+    const code = req.params.employeeCode;
+    const emp = (await EmployeeModel.findOne({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase(), code.toLowerCase()] } }).select("employeeCode").lean()) as any;
+    if (!emp) throw new HttpError(404, "Employee not found");
+    // plain values only, trimmed
+    const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).slice(0, 60).map(([k, v]) => [k.slice(0, 60), typeof v === "string" ? v.trim().slice(0, 500) : typeof v === "number" || typeof v === "boolean" || v === null ? v : JSON.parse(JSON.stringify(v ?? null))]));
+    const value = isList ? (body.data as Record<string, unknown>[]).map(clean) : clean(body.data as Record<string, unknown>);
+    await EmployeeProfileModel.updateOne({ tenantSlug, employeeCode: emp.employeeCode }, { $set: { [section]: value } }, { upsert: true });
+    await audit("EMPLOYEE_PROFILE_UPDATED", "Employee", emp.employeeCode, { tenantSlug, section });
+    res.json({ data: { ok: true, section, value } });
   })
 );
 

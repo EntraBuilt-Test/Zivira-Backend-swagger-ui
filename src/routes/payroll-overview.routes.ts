@@ -1,6 +1,7 @@
 // src/routes/payroll-overview.routes.ts
 // Dec 2026 -- greytHR-style Payroll tab (HR portal): Payroll Overview + month switches + Stop Salary.
 // Mounted under /company/payroll (company admin only, same as the rest of /company).
+import { EmployeeProfileModel } from "../models/employee-profile.model.js";
 import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler } from "../http/async-handler.js";
@@ -83,7 +84,9 @@ payrollOverviewRouter.get(
     // bank transfer vs cash = has a bank account in onboarding or not
     const codes = runs.map((r) => r.employeeCode);
     const ob = codes.length ? ((await OnboardingModel.find({ tenantSlug, employeeCode: { $in: codes } }, { employeeCode: 1, bank: 1 }).lean()) as any[]) : [];
-    const hasBank = new Set(ob.filter((o) => String(o.bank?.accountNumber ?? "").trim()).map((o) => o.employeeCode));
+    // bank from the Employee Profile (Pay & Benefits) first, else from onboarding
+    const pb = codes.length ? ((await EmployeeProfileModel.find({ tenantSlug, employeeCode: { $in: codes } }, { employeeCode: 1, bank: 1 }).lean()) as any[]) : [];
+    const hasBank = new Set([...ob, ...pb].filter((o) => String(o.bank?.accountNumber ?? "").trim()).map((o) => o.employeeCode));
     const unpaid = runs.filter((r: any) => !r.paidAt);
 
     const settledFfs = (await FinalSettlementModel.find({ tenantSlug, status: "SETTLED", settlementMonth: month }).lean()) as any[];
@@ -418,6 +421,10 @@ payrollOverviewRouter.get(
     const [emps, ob] = await Promise.all([people(tenantSlug), OnboardingModel.find({ tenantSlug, employeeCode: { $in: codes } }, { employeeCode: 1, bank: 1 }).lean()]);
     const by = new Map(emps.map((e) => [e.employeeCode, e]));
     const bankBy = new Map((ob as any[]).map((o) => [o.employeeCode, o.bank ?? null]));
+    // Employee Profile (Pay & Benefits) bank wins when it has an account number
+    for (const pr of (await EmployeeProfileModel.find({ tenantSlug, employeeCode: { $in: codes } }, { employeeCode: 1, bank: 1 }).lean()) as any[]) {
+      if (String(pr.bank?.accountNumber ?? "").trim()) bankBy.set(pr.employeeCode, pr.bank);
+    }
     const rows = runs.map((r) => {
       const b: any = bankBy.get(r.employeeCode);
       const acct = String(b?.accountNumber ?? "").trim();
