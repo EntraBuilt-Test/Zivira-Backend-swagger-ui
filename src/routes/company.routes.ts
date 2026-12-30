@@ -4682,23 +4682,41 @@ companyRouter.post(
     const monthEnd = new Date(Date.UTC(py, pmo, 1));
     const ruleNow = await getActiveStatutoryRule(tenantSlug);
 
-    for (const employee of employees) {
-      const existing = await PayrollRunModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, month });
+    // Dec 2026 -- speed: load everything for the month in a few queries (not ~8 per employee), then work on
+    // 20 employees at a time. Same rules as before.
+    const codes = employees.map((e) => e.employeeCode);
+    const [existingRows, structures, loans, arrearRows, reimbRows] = await Promise.all([
+      PayrollRunModel.find({ tenantSlug, month, employeeCode: { $in: codes } }),
+      SalaryStructureModel.find({ tenantSlug, employeeCode: { $in: codes }, status: "ACTIVE", effectiveFrom: { $lt: monthEnd } }).sort({ effectiveFrom: -1, createdAt: -1 }).lean(),
+      LoanModel.find({ tenantSlug, employeeCode: { $in: codes }, status: "ACTIVE", startMonth: { $lte: month } }).sort({ createdAt: 1 }),
+      ArrearModel.find({ tenantSlug, employeeCode: { $in: codes }, month, status: "PENDING" }),
+      ReimbursementModel.find({ tenantSlug, employeeCode: { $in: codes }, month, status: "APPROVED" })
+    ]);
+    const existingBy = new Map(existingRows.map((r) => [r.employeeCode, r]));
+    const structureBy = new Map<string, any>(); for (const s of structures as any[]) if (!structureBy.has(s.employeeCode)) structureBy.set(s.employeeCode, s);
+    const loanBy = new Map<string, any>(); for (const l of loans as any[]) if (!loanBy.has(l.employeeCode)) loanBy.set(l.employeeCode, l);
+    const groupBy = <T extends { employeeCode: string }>(list: T[]) => { const m = new Map<string, T[]>(); for (const x of list) m.set(x.employeeCode, [...(m.get(x.employeeCode) || []), x]); return m; };
+    const arrearsBy = groupBy(arrearRows as any[]);
+    const reimbBy = groupBy(reimbRows as any[]);
+    const wdCache = new Map<string, Promise<number>>();
+    const wdFor = (state: unknown) => { const k = String(state ?? ""); if (!wdCache.has(k)) wdCache.set(k, workingDaysFor(tenantSlug, month, k || null, pm.cutoff)); return wdCache.get(k)!; };
+    const rule = ruleNow;
+
+    async function processOne(employee: any) {
+      const existing = existingBy.get(employee.employeeCode);
       if (existing) {
-        // Dec 2026 -- a DRAFT row is refreshed: LOP days, new arrears and new reimbursements for the month.
+        // a DRAFT row is refreshed: working days, LOP days, new arrears / reimbursements, PF / ESI / PT.
         // Approved / locked rows are never touched.
         if (existing.status === "DRAFT") {
           let changed = false;
-          // cutoff dates may have changed -> working days
-          const wd = await workingDaysFor(tenantSlug, month, employee.state, pm.cutoff);
+          const wd = await wdFor(employee.state);
           if (wd !== existing.workingDays) { existing.workingDays = wd; existing.lwpDeduction = lwpDeductionOf(existing, existing.lwpDays); changed = true; }
           const lwp = lopFor(employee.employeeCode);
           if (lwp !== existing.lwpDays) { existing.lwpDays = lwp; existing.lwpDeduction = lwpDeductionOf(existing, lwp); changed = true; }
-          const newArrears = await ArrearModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "PENDING" });
-          if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s, a) => s + a.amount, 0); changed = true; }
-          const newReimb = await ReimbursementModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "APPROVED" });
-          if (newReimb.length) { (existing as any).reimbursement = ((existing as any).reimbursement ?? 0) + newReimb.reduce((s, a) => s + a.amount, 0); changed = true; }
-          // PF / ESI / PT with the current Payroll Settings rules
+          const newArrears = arrearsBy.get(employee.employeeCode) || [];
+          if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
+          const newReimb = reimbBy.get(employee.employeeCode) || [];
+          if (newReimb.length) { (existing as any).reimbursement = ((existing as any).reimbursement ?? 0) + newReimb.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
           const st = computeStatutoryDeductions(ruleNow, existing.basic, existing.grossEarnings, month);
           for (const k of ["pfEmployee", "pfEmployer", "professionalTax", "esiEmployee", "esiEmployer"] as const) {
             if ((existing as any)[k] !== st[k]) { (existing as any)[k] = st[k]; changed = true; }
@@ -4706,92 +4724,54 @@ companyRouter.post(
           if (changed) {
             existing.netPay = payrollNetOf(existing);
             await existing.save();
-            if (newArrears.length) await ArrearModel.updateMany({ _id: { $in: newArrears.map((a) => a._id) } }, { status: "APPLIED" });
-            if (newReimb.length) await ReimbursementModel.updateMany({ _id: { $in: newReimb.map((a) => a._id) } }, { status: "APPLIED" });
+            if (newArrears.length) await ArrearModel.updateMany({ _id: { $in: newArrears.map((a: any) => a._id) } }, { status: "APPLIED" });
+            if (newReimb.length) await ReimbursementModel.updateMany({ _id: { $in: newReimb.map((a: any) => a._id) } }, { status: "APPLIED" });
             refreshed.push(employee.employeeCode);
-            continue;
+            return;
           }
         }
-        skipped.push(employee.employeeCode); continue;
+        skipped.push(employee.employeeCode); return;
       }
 
       // Salary Revisions: the latest structure that has started by the end of this month.
-      const structure = await SalaryStructureModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE", effectiveFrom: { $lt: monthEnd } })
-        .sort({ effectiveFrom: -1, createdAt: -1 })
-        .lean();
-      if (!structure) { skipped.push(employee.employeeCode); continue; }
+      const structure = structureBy.get(employee.employeeCode);
+      if (!structure) { skipped.push(employee.employeeCode); return; }
 
       const basic = Math.round((structure.ctc * structure.basicPercent) / 100);
       const hra = Math.round((structure.ctc * structure.hraPercent) / 100);
       const allowance = Math.round((structure.ctc * structure.allowancePercent) / 100);
       const grossEarnings = basic + hra + allowance;
 
-      const workingDays = await workingDaysFor(tenantSlug, month, employee.state, pm.cutoff);
-      // Zivira_HR_Client_Requirement_1A.docx §25 "Leave -> Attendance -> LWP if applicable -> Payroll":
-      // ABSENT attendance + approved Loss of Pay leave + (Dec 2026) paid leave beyond eligibility,
-      // or HR's corrected days from Employee LOP Days.
+      const workingDays = await wdFor(employee.state);
       const lwpDays = lopFor(employee.employeeCode);
       const lwpDeduction = Math.round((grossEarnings / workingDays) * lwpDays);
 
-      // Phase 1 MVP items: Loan (EMI deduction) and Arrears (one-off
-      // adjustment), both picked up automatically at generation time.
-      const loan = await LoanModel.findOne({ tenantSlug, employeeCode: employee.employeeCode, status: "ACTIVE", startMonth: { $lte: month } }).sort({ createdAt: 1 });
+      const loan = loanBy.get(employee.employeeCode) || null;
       const loanDeduction = loan ? Math.min(loan.emiAmount, loan.remainingBalance) : 0;
+      const pendingArrears = arrearsBy.get(employee.employeeCode) || [];
+      const arrears = pendingArrears.reduce((sum: number, a: any) => sum + a.amount, 0);
+      const pendingReimb = reimbBy.get(employee.employeeCode) || [];
+      const reimbursement = pendingReimb.reduce((sum: number, a: any) => sum + a.amount, 0);
 
-      const pendingArrears = await ArrearModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "PENDING" });
-      const arrears = pendingArrears.reduce((sum, a) => sum + a.amount, 0);
-      const pendingReimb = await ReimbursementModel.find({ tenantSlug, employeeCode: employee.employeeCode, month, status: "APPROVED" });
-      const reimbursement = pendingReimb.reduce((sum, a) => sum + a.amount, 0);
-
-      // Phase 2 "Advanced Statutory Calculations" (PF/PT/ESI) and "OT" —
-      // computed from whichever StatutoryRule is ACTIVE for the tenant
-      // right now, baked into this row so it never silently changes later.
-      const rule = await getActiveStatutoryRule(tenantSlug);
       const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, basic, grossEarnings, month);
       const { otHours, otAmount } = await computeOvertimeForMonth(tenantSlug, employee.employeeCode, month, rule, basic, workingDays);
-
       const netPay = payrollNetOf({ grossEarnings, lwpDeduction, loanDeduction, arrears, pfEmployee, professionalTax, esiEmployee, otAmount, reimbursement });
 
       const row = await PayrollRunModel.create({
-        tenantSlug,
-        employeeCode: employee.employeeCode,
-        month,
-        basic,
-        hra,
-        allowance,
-        grossEarnings,
-        workingDays,
-        lwpDays,
-        lwpDeduction,
-        loanDeduction,
-        loanId: loan ? loan._id : null,
-        arrears,
-        pfEmployee,
-        pfEmployer,
-        professionalTax,
-        esiEmployee,
-        esiEmployer,
-        otHours,
-        otAmount,
-        reimbursement,
-        netPay,
-        status: "DRAFT"
+        tenantSlug, employeeCode: employee.employeeCode, month, basic, hra, allowance, grossEarnings, workingDays, lwpDays, lwpDeduction,
+        loanDeduction, loanId: loan ? loan._id : null, arrears, pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer,
+        otHours, otAmount, reimbursement, netPay, status: "DRAFT"
       });
-
       if (loan) {
         loan.remainingBalance = Math.max(0, loan.remainingBalance - loanDeduction);
         if (loan.remainingBalance === 0) loan.status = "CLOSED";
         await loan.save();
       }
-      if (pendingArrears.length) {
-        await ArrearModel.updateMany({ _id: { $in: pendingArrears.map((a) => a._id) } }, { status: "APPLIED" });
-      }
-      if (pendingReimb.length) {
-        await ReimbursementModel.updateMany({ _id: { $in: pendingReimb.map((a) => a._id) } }, { status: "APPLIED" });
-      }
-
+      if (pendingArrears.length) await ArrearModel.updateMany({ _id: { $in: pendingArrears.map((a: any) => a._id) } }, { status: "APPLIED" });
+      if (pendingReimb.length) await ReimbursementModel.updateMany({ _id: { $in: pendingReimb.map((a: any) => a._id) } }, { status: "APPLIED" });
       created.push(serializeDocument(row));
     }
+    for (let i = 0; i < employees.length; i += 20) await Promise.all(employees.slice(i, i + 20).map((e) => processOne(e)));
 
     await audit("PAYROLL_RUN_GENERATED", "PayrollRun", undefined, { tenantSlug, month, createdCount: created.length, skippedCount: skipped.length, refreshedCount: refreshed.length });
     res.status(201).json({ data: created, skipped, refreshed, month });
