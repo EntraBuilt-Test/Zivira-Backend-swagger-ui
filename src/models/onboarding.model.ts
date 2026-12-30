@@ -40,6 +40,9 @@ const onboardingSchema = new Schema(
     experience: { type: [Schema.Types.Mixed], default: [] },
     bank: { type: Schema.Types.Mixed, default: null },
     statutory: { type: Schema.Types.Mixed, default: null },
+    // Dec 2026 -- onboarding also fills the HR profile's Family Details and Referral Details
+    family: { type: [Schema.Types.Mixed], default: [] },      // { name, relationship, dob, contactNumber, profession }
+    references: { type: [Schema.Types.Mixed], default: [] }, // { name, relationship, contactNumber, email, occupation, address }
     documents: {
       type: [documentSchema],
       default: () => [

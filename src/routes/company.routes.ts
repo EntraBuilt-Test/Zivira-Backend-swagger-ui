@@ -677,13 +677,13 @@ companyRouter.get(
     const codes = [code, code.toUpperCase(), code.toLowerCase()];
     const [profile, onboarding] = await Promise.all([
       EmployeeProfileModel.findOne({ tenantSlug, employeeCode: { $in: codes } }).lean(),
-      OnboardingModel.findOne({ tenantSlug, employeeCode: { $in: codes } }).select("personal address education experience bank statutory").lean()
+      OnboardingModel.findOne({ tenantSlug, employeeCode: { $in: codes } }).select("personal address education experience bank statutory family references").lean()
     ]);
     const p: any = profile || {};
     const data: Record<string, unknown> = {};
     for (const k of EMPLOYEE_PROFILE_SECTIONS) data[k] = p[k] ?? (EMPLOYEE_PROFILE_LISTS.has(k) ? [] : {});
     const o: any = onboarding || {};
-    res.json({ data: { profile: data, updatedAt: p.updatedAt ?? null, onboarding: { personal: o.personal ?? null, address: o.address ?? null, education: o.education ?? [], experience: o.experience ?? [], bank: o.bank ?? null, statutory: o.statutory ?? null } } });
+    res.json({ data: { profile: data, updatedAt: p.updatedAt ?? null, onboarding: { personal: o.personal ?? null, address: o.address ?? null, education: o.education ?? [], experience: o.experience ?? [], bank: o.bank ?? null, statutory: o.statutory ?? null, family: o.family ?? [], references: o.references ?? [] } } });
   })
 );
 companyRouter.put(

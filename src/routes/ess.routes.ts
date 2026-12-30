@@ -121,7 +121,9 @@ const onboardingSaveSchema = z.object({
   education: z.array(z.record(z.any())).optional(),
   experience: z.array(z.record(z.any())).optional(),
   bank: z.record(z.any()).optional(),
-  statutory: z.record(z.any()).optional()
+  statutory: z.record(z.any()).optional(),
+  family: z.array(z.record(z.any())).optional(),
+  references: z.array(z.record(z.any())).optional()
 });
 
 // "SAVE & EXIT" — partial save, does not require every field, moves
@@ -143,6 +145,8 @@ essRouter.put(
     if (body.experience !== undefined) row.experience = body.experience;
     if (body.bank !== undefined) row.bank = body.bank;
     if (body.statutory !== undefined) row.statutory = body.statutory;
+    if (body.family !== undefined) (row as any).family = body.family;
+    if (body.references !== undefined) (row as any).references = body.references;
     if (row.status === "EMAIL_SENT" || row.status === "PASSWORD_CREATED" || row.status === "INITIATED" || row.status === "NOT_STARTED") {
       row.status = "IN_PROGRESS";
     }
@@ -257,6 +261,20 @@ essRouter.post(
     row.status = "SUBMITTED";
     row.submittedAt = new Date();
     await row.save();
+    // Dec 2026 -- what the employee filled goes onto their Employee record where HR has nothing yet
+    // (DOB, gender, mobile, personal email), so the HR profile shows it straight away.
+    {
+      const p: any = row.personal || {};
+      const emp: any = await EmployeeModel.findOne({ tenantSlug, employeeCode });
+      if (emp) {
+        const dob = p.dob ? new Date(p.dob) : null;
+        if (!emp.dob && dob && !Number.isNaN(dob.getTime())) emp.dob = dob;
+        if (!emp.gender && p.gender) emp.gender = p.gender;
+        if (!emp.phone && p.mobile) emp.phone = p.mobile;
+        if (!emp.personalEmail && p.personalEmail) emp.personalEmail = String(p.personalEmail).toLowerCase();
+        if (emp.isModified()) await emp.save();
+      }
+    }
     await audit("ONBOARDING_SUBMITTED", "Onboarding", String(row._id), { tenantSlug, employeeCode });
     res.json({ data: serializeDocument(row) });
   })
