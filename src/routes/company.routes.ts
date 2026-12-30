@@ -4700,13 +4700,29 @@ companyRouter.post(
     // Dec 2026 -- speed: load everything for the month in a few queries (not ~8 per employee), then work on
     // 20 employees at a time. Same rules as before.
     const codes = employees.map((e) => e.employeeCode);
-    const [existingRows, structures, loans, arrearRows, reimbRows] = await Promise.all([
+    const [existingRows, structures, loans, arrearRows, reimbRows, ctcRows] = await Promise.all([
       PayrollRunModel.find({ tenantSlug, month, employeeCode: { $in: codes } }),
       SalaryStructureModel.find({ tenantSlug, employeeCode: { $in: codes }, status: "ACTIVE", effectiveFrom: { $lt: monthEnd } }).sort({ effectiveFrom: -1, createdAt: -1 }).lean(),
       LoanModel.find({ tenantSlug, employeeCode: { $in: codes }, status: "ACTIVE", startMonth: { $lte: month } }).sort({ createdAt: 1 }),
       ArrearModel.find({ tenantSlug, employeeCode: { $in: codes }, month, status: "PENDING" }),
-      ReimbursementModel.find({ tenantSlug, employeeCode: { $in: codes }, month, status: "APPROVED" })
+      ReimbursementModel.find({ tenantSlug, employeeCode: { $in: codes }, month, status: "APPROVED" }),
+      EmployeeCtcModel.find({ tenantSlug, employeeCode: { $in: codes } }).lean() as Promise<any[]>
     ]);
+    // Dec 2026 -- Basic / HRA / allowance come straight from the CTC amounts in force for the month (the latest
+    // revision started by the month's end, else the current CTC), so the payslip shows exactly the CTC
+    // (e.g. Medical 1,500, not 1,497). The salary structure's percentages are used only when there is no CTC.
+    const ctcAmountsFor = (code: string): { basic: number; hra: number; allowance: number } | null => {
+      const mine = (ctcRows as any[]).filter((c) => c.employeeCode === code);
+      const rev = mine.filter((c) => c.version === "REVISION" && c.effectiveFrom && new Date(c.effectiveFrom).getTime() < monthEnd.getTime())
+        .sort((x, y) => new Date(y.effectiveFrom).getTime() - new Date(x.effectiveFrom).getTime())[0];
+      const c = rev ?? mine.find((x) => x.version === "CURRENT");
+      if (!c || !(Number(c.basic) > 0)) return null;
+      const v = (k: string) => Number(c[k]) || 0;
+      return {
+        basic: Math.round(v("basic")), hra: Math.round(v("hra")),
+        allowance: Math.round(v("edu") + v("medical") + v("uniform") + v("bonus") + v("lta") + v("supplementary"))
+      };
+    };
     const existingBy = new Map(existingRows.map((r) => [r.employeeCode, r]));
     const structureBy = new Map<string, any>(); for (const s of structures as any[]) if (!structureBy.has(s.employeeCode)) structureBy.set(s.employeeCode, s);
     const loanBy = new Map<string, any>(); for (const l of loans as any[]) if (!loanBy.has(l.employeeCode)) loanBy.set(l.employeeCode, l);
@@ -4724,6 +4740,13 @@ companyRouter.post(
         // Approved / locked rows are never touched.
         if (existing.status === "DRAFT") {
           let changed = false;
+          const amt = ctcAmountsFor(employee.employeeCode);
+          if (amt && (amt.basic !== existing.basic || amt.hra !== existing.hra || amt.allowance !== existing.allowance)) {
+            existing.basic = amt.basic; existing.hra = amt.hra; existing.allowance = amt.allowance;
+            existing.grossEarnings = amt.basic + amt.hra + amt.allowance;
+            existing.lwpDeduction = lwpDeductionOf(existing, existing.lwpDays);
+            changed = true;
+          }
           const wd = await wdFor(employee.state);
           if (wd !== existing.workingDays) { existing.workingDays = wd; existing.lwpDeduction = lwpDeductionOf(existing, existing.lwpDays); changed = true; }
           const lwp = lopFor(employee.employeeCode);
@@ -4750,11 +4773,12 @@ companyRouter.post(
 
       // Salary Revisions: the latest structure that has started by the end of this month.
       const structure = structureBy.get(employee.employeeCode);
-      if (!structure) { skipped.push(employee.employeeCode); return; }
+      const amt = ctcAmountsFor(employee.employeeCode);
+      if (!structure && !amt) { skipped.push(employee.employeeCode); return; }
 
-      const basic = Math.round((structure.ctc * structure.basicPercent) / 100);
-      const hra = Math.round((structure.ctc * structure.hraPercent) / 100);
-      const allowance = Math.round((structure.ctc * structure.allowancePercent) / 100);
+      const basic = amt ? amt.basic : Math.round((structure.ctc * structure.basicPercent) / 100);
+      const hra = amt ? amt.hra : Math.round((structure.ctc * structure.hraPercent) / 100);
+      const allowance = amt ? amt.allowance : Math.round((structure.ctc * structure.allowancePercent) / 100);
       const grossEarnings = basic + hra + allowance;
 
       const workingDays = await wdFor(employee.state);

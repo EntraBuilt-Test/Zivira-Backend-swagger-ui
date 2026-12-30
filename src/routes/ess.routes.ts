@@ -16,6 +16,36 @@ import { audit } from "../utils/audit.js";
 import { serializeDocument } from "../utils/serialize.js";
 import { afterManagerDecision, managerActor } from "../utils/approval-trail.js";
 import { PayrollMonthModel } from "../models/payroll-month.model.js";
+import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
+
+// Dec 2026 -- payslips show every CTC component (same as the HR portal payslip). The CTC in force for a
+// month = the latest revision started by the month's end, else the current CTC. The payroll row's allowance
+// is split across Edu / Medical / Uniform / Bonus / LTA / Supplementary in that CTC's proportions.
+const CTC_PARTS: Array<[string, string]> = [["edu", "Education Allowance"], ["medical", "Medical Allowance"], ["uniform", "Uniform Allowance"], ["bonus", "Bonus"], ["lta", "LTA"], ["supplementary", "Supplementary Allowance"]];
+const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+async function withCtcParts(tenantSlug: string, employeeCode: string, rows: any[]) {
+  const ctcs = (await EmployeeCtcModel.find({ tenantSlug, employeeCode }).lean()) as any[];
+  return rows.map((r) => {
+    const [y, m] = String(r.month).split("-").map(Number);
+    const monthEnd = new Date(Date.UTC(y, m, 1)).getTime();
+    const rev = ctcs.filter((c) => c.version === "REVISION" && c.effectiveFrom && new Date(c.effectiveFrom).getTime() < monthEnd)
+      .sort((a, b) => new Date(b.effectiveFrom).getTime() - new Date(a.effectiveFrom).getTime())[0];
+    const c = rev ?? ctcs.find((x) => x.version === "CURRENT") ?? null;
+    const total = c ? CTC_PARTS.reduce((s, [k]) => s + num(c[k]), 0) : 0;
+    const allowance = num(r.allowance);
+    let used = 0;
+    const allowanceParts: Array<[string, number]> = total > 0
+      ? CTC_PARTS.map(([k, label], i) => { const v = i === CTC_PARTS.length - 1 ? allowance - used : Math.round((allowance * num(c[k])) / total); used += v; return [label, v] as [string, number]; })
+      : [["Allowance", allowance]];
+    const ctc = c ? {
+      label: c.version === "REVISION" ? "Revised" : "Current", effectiveFrom: c.effectiveFrom ?? null,
+      basic: num(c.basic), hra: num(c.hra), edu: num(c.edu), medical: num(c.medical), uniform: num(c.uniform), bonus: num(c.bonus), lta: num(c.lta),
+      supplementary: num(c.supplementary), grossMonthly: num(c.grossMonthly), grossAnnual: num(c.grossAnnual), pf: num(c.pf),
+      bonusAnnual: num(c.bonusAnnual), gratuityAnnual: num(c.gratuityAnnual), ltaAnnual: num(c.ltaAnnual), totalCtc: num(c.totalCtc)
+    } : null;
+    return { ...serializeDocument(r), allowanceParts, ctc };
+  });
+}
 
 // Employee Self-Service (ESS) — Zivira_HR_Client_Requirement_1B.docx
 // "complete employee journey": EMPLOYEE LOGIN -> CREATE PASSWORD ->
@@ -434,7 +464,7 @@ essRouter.get(
       .lean();
     // Dec 2026 -- months HR put on "Employee View: Hold" in Payroll Overview are not shown yet.
     const held = new Set((await PayrollMonthModel.find({ tenantSlug, employeeViewHeld: true }, { month: 1 }).lean()).map((d: any) => d.month));
-    res.json({ data: rows.filter((r) => !held.has(r.month)).map(serializeDocument) });
+    res.json({ data: await withCtcParts(tenantSlug!, employeeCode!, rows.filter((r) => !held.has(r.month))) });
   })
 );
 
@@ -444,7 +474,7 @@ essRouter.get(
     const { tenantSlug, employeeCode } = req.auth!;
     const row = await PayrollRunModel.findOne({ _id: req.params.id, tenantSlug, employeeCode, status: { $in: ["HR_APPROVED", "LOCKED"] } }).lean();
     if (!row || (await PayrollMonthModel.exists({ tenantSlug, month: row.month, employeeViewHeld: true }))) throw new HttpError(404, "Payslip not found");
-    res.json({ data: serializeDocument(row) });
+    res.json({ data: (await withCtcParts(tenantSlug!, employeeCode!, [row]))[0] });
   })
 );
 
