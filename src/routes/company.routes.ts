@@ -4726,6 +4726,15 @@ companyRouter.post(
       };
     };
     const existingBy = new Map(existingRows.map((r) => [r.employeeCode, r]));
+    // Dec 2026 -- loan EMI is worked out fresh every run: this month's EMI = the loan's EMI now (HR can change it),
+    // capped at what is still owed after OTHER months' deductions. The loan balance is recalculated from the payroll
+    // rows after the run (principal - all deductions), so running payroll again never deducts twice.
+    const loanIds = (loans as any[]).map((l) => l._id);
+    const paidOther = new Map((await PayrollRunModel.aggregate([
+      { $match: { tenantSlug, loanId: { $in: loanIds }, month: { $ne: month } } },
+      { $group: { _id: "$loanId", amt: { $sum: "$loanDeduction" } } }
+    ])).map((p: any) => [String(p._id), Number(p.amt) || 0]));
+    const emiFor = (loan: any) => Math.max(0, Math.min(Number(loan.emiAmount) || 0, (Number(loan.principal) || 0) - (paidOther.get(String(loan._id)) ?? 0)));
     const structureBy = new Map<string, any>(); for (const s of structures as any[]) if (!structureBy.has(s.employeeCode)) structureBy.set(s.employeeCode, s);
     const loanBy = new Map<string, any>(); for (const l of loans as any[]) if (!loanBy.has(l.employeeCode)) loanBy.set(l.employeeCode, l);
     const groupBy = <T extends { employeeCode: string }>(list: T[]) => { const m = new Map<string, T[]>(); for (const x of list) m.set(x.employeeCode, [...(m.get(x.employeeCode) || []), x]); return m; };
@@ -4755,11 +4764,13 @@ companyRouter.post(
           if (lwp !== existing.lwpDays) { existing.lwpDays = lwp; existing.lwpDeduction = lwpDeductionOf(existing, lwp); changed = true; }
           const newArrears = arrearsBy.get(employee.employeeCode) || [];
           if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
-          // Dec 2026 -- a loan added after the month's draft row was made: take this month's EMI now.
-          const newLoan = !existing.loanId ? loanBy.get(employee.employeeCode) : null;
-          if (newLoan) {
-            existing.loanDeduction = Math.min(newLoan.emiAmount, newLoan.remainingBalance);
-            (existing as any).loanId = newLoan._id;
+          // Dec 2026 -- loan: the employee's active loan now (a new loan, a changed EMI, or a closed loan = no EMI).
+          const activeLoan = loanBy.get(employee.employeeCode) || null;
+          const wantLoanId = activeLoan ? String(activeLoan._id) : null;
+          const wantEmi = activeLoan ? emiFor(activeLoan) : 0;
+          if (String(existing.loanId ?? "") !== String(wantLoanId ?? "") || Number(existing.loanDeduction || 0) !== wantEmi) {
+            existing.loanDeduction = wantEmi;
+            (existing as any).loanId = activeLoan ? activeLoan._id : null;
             changed = true;
           }
           const newReimb = reimbBy.get(employee.employeeCode) || [];
@@ -4772,11 +4783,6 @@ companyRouter.post(
           if (changed) {
             existing.netPay = payrollNetOf(existing);
             await existing.save();
-            if (newLoan) {
-              newLoan.remainingBalance = Math.max(0, newLoan.remainingBalance - existing.loanDeduction);
-              if (newLoan.remainingBalance === 0) newLoan.status = "CLOSED";
-              await newLoan.save();
-            }
             if (newArrears.length) await ArrearModel.updateMany({ _id: { $in: newArrears.map((a: any) => a._id) } }, { status: "APPLIED" });
             if (newReimb.length) await ReimbursementModel.updateMany({ _id: { $in: newReimb.map((a: any) => a._id) } }, { status: "APPLIED" });
             refreshed.push(employee.employeeCode);
@@ -4801,7 +4807,7 @@ companyRouter.post(
       const lwpDeduction = Math.round((grossEarnings / workingDays) * lwpDays);
 
       const loan = loanBy.get(employee.employeeCode) || null;
-      const loanDeduction = loan ? Math.min(loan.emiAmount, loan.remainingBalance) : 0;
+      const loanDeduction = loan ? emiFor(loan) : 0;
       const pendingArrears = arrearsBy.get(employee.employeeCode) || [];
       const arrears = pendingArrears.reduce((sum: number, a: any) => sum + a.amount, 0);
       const pendingReimb = reimbBy.get(employee.employeeCode) || [];
@@ -4817,16 +4823,24 @@ companyRouter.post(
         loanDeduction, loanId: loan ? loan._id : null, arrears, pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer,
         otHours, otAmount, reimbursement, netPay, status: "DRAFT"
       });
-      if (loan) {
-        loan.remainingBalance = Math.max(0, loan.remainingBalance - loanDeduction);
-        if (loan.remainingBalance === 0) loan.status = "CLOSED";
-        await loan.save();
-      }
       if (pendingArrears.length) await ArrearModel.updateMany({ _id: { $in: pendingArrears.map((a: any) => a._id) } }, { status: "APPLIED" });
       if (pendingReimb.length) await ReimbursementModel.updateMany({ _id: { $in: pendingReimb.map((a: any) => a._id) } }, { status: "APPLIED" });
       created.push(serializeDocument(row));
     }
     for (let i = 0; i < employees.length; i += 20) await Promise.all(employees.slice(i, i + 20).map((e) => processOne(e)));
+
+    // Dec 2026 -- loan balance = principal - every payroll deduction for it. A loan is closed when the
+    // month that clears it is locked (Payroll Overview > Lock), not while the row is still a draft.
+    if (loanIds.length) {
+      const allPaid = new Map((await PayrollRunModel.aggregate([
+        { $match: { tenantSlug, loanId: { $in: loanIds } } },
+        { $group: { _id: "$loanId", amt: { $sum: "$loanDeduction" } } }
+      ])).map((p: any) => [String(p._id), Number(p.amt) || 0]));
+      await Promise.all((loans as any[]).map((l) => {
+        const bal = Math.max(0, (Number(l.principal) || 0) - (allPaid.get(String(l._id)) ?? 0));
+        return bal !== l.remainingBalance ? LoanModel.updateOne({ _id: l._id }, { $set: { remainingBalance: bal } }) : null;
+      }));
+    }
 
     await audit("PAYROLL_RUN_GENERATED", "PayrollRun", undefined, { tenantSlug, month, createdCount: created.length, skippedCount: skipped.length, refreshedCount: refreshed.length });
     res.status(201).json({ data: created, skipped, refreshed, month });

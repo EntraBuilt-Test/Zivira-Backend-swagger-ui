@@ -146,6 +146,8 @@ payrollOverviewRouter.put(
       if (!rows) throw new HttpError(400, "Process the payroll for this month before locking it");
       await PayrollRunModel.updateMany({ tenantSlug, month, status: "DRAFT" }, { $set: { status: "HR_APPROVED", approvedBy: req.auth!.sub ?? null, approvedAt: new Date() } });
       await PayrollRunModel.updateMany({ tenantSlug, month, status: "HR_APPROVED" }, { $set: { status: "LOCKED" } });
+      // Dec 2026 -- loans fully repaid by now are closed when the month is locked.
+      await LoanModel.updateMany({ tenantSlug, status: "ACTIVE", remainingBalance: { $lte: 0 } }, { $set: { status: "CLOSED" } });
     } else if (body.payrollLocked === false) {
       await PayrollRunModel.updateMany({ tenantSlug, month, status: "LOCKED" }, { $set: { status: "HR_APPROVED" } });
     }
