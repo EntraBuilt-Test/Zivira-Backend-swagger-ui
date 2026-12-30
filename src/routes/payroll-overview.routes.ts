@@ -241,7 +241,7 @@ payrollOverviewRouter.put(
       const emp = (await EmployeeModel.findOne({ tenantSlug, employeeCode: body.employeeCode }).lean()) as any;
       const days = body.days !== null ? body.days : (await lopAutoMap(tenantSlug, [emp ?? { employeeCode: body.employeeCode }], month)).get(body.employeeCode)?.auto ?? 0;
       row.lwpDays = days; row.lwpDeduction = lwpDeductionOf(row, days);
-      { const e = earnedOf(row as any); applyStatutory(row, statutoryOf(await activeRuleOf(tenantSlug), e.basic, e.gross, month)); }
+      { const e = earnedOf(row as any); applyStatutory(row, statutoryOf(await activeRuleOf(tenantSlug), e.basic, e.gross, month, row.grossEarnings)); }
       row.netPay = payrollNetOf(row);
       await row.save();
     }
@@ -604,7 +604,7 @@ async function refreshDraftLop(tenantSlug: string, month: string, codes: string[
     const days = ov.has(r.employeeCode) ? ov.get(r.employeeCode)! : auto.get(r.employeeCode)?.auto ?? 0;
     let changed = false;
     if (days !== r.lwpDays) { r.lwpDays = days; r.lwpDeduction = lwpDeductionOf(r, days); changed = true; }
-    { const e = earnedOf(r as any); if (applyStatutory(r, statutoryOf(rule, e.basic, e.gross, month))) changed = true; }
+    { const e = earnedOf(r as any); if (applyStatutory(r, statutoryOf(rule, e.basic, e.gross, month, r.grossEarnings))) changed = true; }
     if (changed) { r.netPay = payrollNetOf(r); await r.save(); n++; }
   }
   return n;

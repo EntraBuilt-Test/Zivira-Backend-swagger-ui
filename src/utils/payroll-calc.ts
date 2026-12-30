@@ -53,7 +53,8 @@ export async function lopAutoMap(tenantSlug: string, employees: { employeeCode: 
 export async function activeRuleOf(tenantSlug: string) {
   return (await StatutoryRuleModel.findOne({ tenantSlug, status: "ACTIVE" }).sort({ createdAt: -1 }).lean()) as any;
 }
-export function statutoryOf(rule: any, basic: number, grossEarnings: number, month?: string) {
+// fullGross = monthly gross before Loss of Pay; ESI eligibility is checked on it.
+export function statutoryOf(rule: any, basic: number, grossEarnings: number, month?: string, fullGross?: number) {
   if (!rule) return null;
   const pfWage = Number(rule.pfWageCeiling) > 0 ? Math.min(basic, rule.pfWageCeiling) : basic;
   const pfEmployee = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployeeRate) / 100) : 0;
@@ -65,7 +66,7 @@ export function statutoryOf(rule: any, basic: number, grossEarnings: number, mon
     professionalTax = slab ? (isFeb && slab.februaryAmount !== null && slab.februaryAmount !== undefined ? slab.februaryAmount : slab.amount) : 0;
   }
   let esiEmployee = 0, esiEmployer = 0;
-  if (rule.esiEnabled && grossEarnings <= rule.esiWageCeiling) {
+  if (rule.esiEnabled && (fullGross ?? grossEarnings) <= rule.esiWageCeiling) {
     esiEmployee = Math.round((grossEarnings * rule.esiEmployeeRate) / 100);
     esiEmployer = Math.round((grossEarnings * rule.esiEmployerRate) / 100);
   }
