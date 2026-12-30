@@ -4755,6 +4755,13 @@ companyRouter.post(
           if (lwp !== existing.lwpDays) { existing.lwpDays = lwp; existing.lwpDeduction = lwpDeductionOf(existing, lwp); changed = true; }
           const newArrears = arrearsBy.get(employee.employeeCode) || [];
           if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
+          // Dec 2026 -- a loan added after the month's draft row was made: take this month's EMI now.
+          const newLoan = !existing.loanId ? loanBy.get(employee.employeeCode) : null;
+          if (newLoan) {
+            existing.loanDeduction = Math.min(newLoan.emiAmount, newLoan.remainingBalance);
+            (existing as any).loanId = newLoan._id;
+            changed = true;
+          }
           const newReimb = reimbBy.get(employee.employeeCode) || [];
           if (newReimb.length) { (existing as any).reimbursement = ((existing as any).reimbursement ?? 0) + newReimb.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
           const earned = earnedOf(existing as any);
@@ -4765,6 +4772,11 @@ companyRouter.post(
           if (changed) {
             existing.netPay = payrollNetOf(existing);
             await existing.save();
+            if (newLoan) {
+              newLoan.remainingBalance = Math.max(0, newLoan.remainingBalance - existing.loanDeduction);
+              if (newLoan.remainingBalance === 0) newLoan.status = "CLOSED";
+              await newLoan.save();
+            }
             if (newArrears.length) await ArrearModel.updateMany({ _id: { $in: newArrears.map((a: any) => a._id) } }, { status: "APPLIED" });
             if (newReimb.length) await ReimbursementModel.updateMany({ _id: { $in: newReimb.map((a: any) => a._id) } }, { status: "APPLIED" });
             refreshed.push(employee.employeeCode);
