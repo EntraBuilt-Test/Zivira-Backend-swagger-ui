@@ -14,6 +14,13 @@ export function payrollNetOf(r: any) {
   return n(r.grossEarnings) - n(r.lwpDeduction) - n(r.loanDeduction) + n(r.arrears) + n(r.incentive) - n(r.estimatedTax)
     - n(r.pfEmployee) - n(r.professionalTax) - n(r.esiEmployee) + n(r.otAmount) + n(r.reimbursement);
 }
+// Dec 2026 -- PF / ESI / PT are worked out on what is actually earned for the month (after Loss of Pay):
+// earned Basic = Basic x paid days / standard days, earned Gross = Gross - LOP deduction.
+export function earnedOf(r: { basic: number; grossEarnings: number; workingDays: number; lwpDays: number; lwpDeduction: number }) {
+  const wd = n(r.workingDays);
+  const ratio = wd > 0 ? Math.max(0, (wd - n(r.lwpDays)) / wd) : 1;
+  return { basic: n(r.basic) * ratio, gross: Math.max(0, n(r.grossEarnings) - n(r.lwpDeduction)) };
+}
 export function lwpDeductionOf(r: any, days: number) {
   return n(r.workingDays) ? Math.round((n(r.grossEarnings) / n(r.workingDays)) * days) : 0;
 }
@@ -71,8 +78,15 @@ export function applyStatutory(row: any, st: ReturnType<typeof statutoryOf>) {
   return changed;
 }
 
-// Working days of a payroll month = days in the cutoff period - Sundays - the state's holidays in it.
+// Dec 2026 -- standard days of a payroll month = ALL calendar days in the cutoff period (HR's rule:
+// 26 Nov - 25 Dec = 30 days; Sundays and holidays are paid days, not taken out). One day's pay = Gross / this.
 export async function workingDaysFor(tenantSlug: string, month: string, state: string | null | undefined, cutoff?: { from: string; to: string }) {
+  const c = cutoff ?? (await payrollMonthOf(tenantSlug, month)).cutoff;
+  const { start, end } = cutoffRange(c);
+  return Math.max(1, Math.round((end.getTime() - start.getTime()) / 86400000));
+}
+// (old rule, kept for reference: days in the cutoff period - Sundays - the state's holidays in it)
+export async function workingDaysExclSundaysFor(tenantSlug: string, month: string, state: string | null | undefined, cutoff?: { from: string; to: string }) {
   const c = cutoff ?? (await payrollMonthOf(tenantSlug, month)).cutoff;
   const { start, end } = cutoffRange(c);
   let days = 0;

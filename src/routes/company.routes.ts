@@ -92,7 +92,7 @@ import { syncPayrollStatuses } from "../utils/payroll.js";
 import { PayrollStatusModel } from "../models/payroll-status.model.js";
 import { payrollMonthOf } from "../models/payroll-month.model.js";
 import { ReimbursementModel } from "../models/reimbursement.model.js";
-import { lopAutoMap, payrollNetOf, lwpDeductionOf, workingDaysFor } from "../utils/payroll-calc.js";
+import { lopAutoMap, payrollNetOf, lwpDeductionOf, workingDaysFor, earnedOf } from "../utils/payroll-calc.js";
 import { payrollOverviewRouter } from "./payroll-overview.routes.js";
 import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { PayrollRunModel } from "../models/payroll-run.model.js";
@@ -4755,7 +4755,8 @@ companyRouter.post(
           if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
           const newReimb = reimbBy.get(employee.employeeCode) || [];
           if (newReimb.length) { (existing as any).reimbursement = ((existing as any).reimbursement ?? 0) + newReimb.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
-          const st = computeStatutoryDeductions(ruleNow, existing.basic, existing.grossEarnings, month);
+          const earned = earnedOf(existing as any);
+          const st = computeStatutoryDeductions(ruleNow, earned.basic, earned.gross, month);
           for (const k of ["pfEmployee", "pfEmployer", "professionalTax", "esiEmployee", "esiEmployer"] as const) {
             if ((existing as any)[k] !== st[k]) { (existing as any)[k] = st[k]; changed = true; }
           }
@@ -4792,7 +4793,8 @@ companyRouter.post(
       const pendingReimb = reimbBy.get(employee.employeeCode) || [];
       const reimbursement = pendingReimb.reduce((sum: number, a: any) => sum + a.amount, 0);
 
-      const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, basic, grossEarnings, month);
+      const earned = earnedOf({ basic, grossEarnings, workingDays, lwpDays, lwpDeduction });
+      const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, earned.basic, earned.gross, month);
       const { otHours, otAmount } = await computeOvertimeForMonth(tenantSlug, employee.employeeCode, month, rule, basic, workingDays);
       const netPay = payrollNetOf({ grossEarnings, lwpDeduction, loanDeduction, arrears, pfEmployee, professionalTax, esiEmployee, otAmount, reimbursement });
 

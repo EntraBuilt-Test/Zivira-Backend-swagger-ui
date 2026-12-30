@@ -16,7 +16,7 @@ import { LoanModel } from "../models/loan.model.js";
 import { ArrearModel } from "../models/arrear.model.js";
 import { SalaryStructureModel } from "../models/salary-structure.model.js";
 import { ReimbursementModel } from "../models/reimbursement.model.js";
-import { lopAutoMap, payrollNetOf, lwpDeductionOf, activeRuleOf, statutoryOf, applyStatutory } from "../utils/payroll-calc.js";
+import { lopAutoMap, payrollNetOf, lwpDeductionOf, activeRuleOf, statutoryOf, applyStatutory, earnedOf } from "../utils/payroll-calc.js";
 import { serializeDocument } from "../utils/serialize.js";
 import { FinalSettlementModel } from "../models/final-settlement.model.js";
 import { AttendanceModel } from "../models/attendance.model.js";
@@ -241,7 +241,7 @@ payrollOverviewRouter.put(
       const emp = (await EmployeeModel.findOne({ tenantSlug, employeeCode: body.employeeCode }).lean()) as any;
       const days = body.days !== null ? body.days : (await lopAutoMap(tenantSlug, [emp ?? { employeeCode: body.employeeCode }], month)).get(body.employeeCode)?.auto ?? 0;
       row.lwpDays = days; row.lwpDeduction = lwpDeductionOf(row, days);
-      applyStatutory(row, statutoryOf(await activeRuleOf(tenantSlug), row.basic, row.grossEarnings, month));
+      { const e = earnedOf(row as any); applyStatutory(row, statutoryOf(await activeRuleOf(tenantSlug), e.basic, e.gross, month)); }
       row.netPay = payrollNetOf(row);
       await row.save();
     }
@@ -602,8 +602,9 @@ async function refreshDraftLop(tenantSlug: string, month: string, codes: string[
   let n = 0;
   for (const r of rows) {
     const days = ov.has(r.employeeCode) ? ov.get(r.employeeCode)! : auto.get(r.employeeCode)?.auto ?? 0;
-    let changed = applyStatutory(r, statutoryOf(rule, r.basic, r.grossEarnings, month));
+    let changed = false;
     if (days !== r.lwpDays) { r.lwpDays = days; r.lwpDeduction = lwpDeductionOf(r, days); changed = true; }
+    { const e = earnedOf(r as any); if (applyStatutory(r, statutoryOf(rule, e.basic, e.gross, month))) changed = true; }
     if (changed) { r.netPay = payrollNetOf(r); await r.save(); n++; }
   }
   return n;
