@@ -883,6 +883,21 @@ companyRouter.post(
   })
 );
 
+// HR Employee Directory "No CTC" chip (Dec 2026): codes that have a salary loaded - a CURRENT CTC or an
+// ACTIVE payroll salary structure. Declared before /employees/:employeeCode/... routes.
+companyRouter.get(
+  "/employees-with-ctc",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const [ctc, ss] = await Promise.all([
+      EmployeeCtcModel.distinct("employeeCode", { tenantSlug, version: "CURRENT", grossMonthly: { $gt: 0 } }),
+      SalaryStructureModel.distinct("employeeCode", { tenantSlug, status: "ACTIVE", ctc: { $gt: 0 } })
+    ]);
+    const codes = Array.from(new Set([...ctc, ...ss].map((c) => String(c).toUpperCase())));
+    res.json({ data: { codes } });
+  })
+);
+
 // HR: an employee's CTC breakup (current + revision) loaded by the CTC upload.
 companyRouter.get(
   "/employees/:employeeCode/ctc",
