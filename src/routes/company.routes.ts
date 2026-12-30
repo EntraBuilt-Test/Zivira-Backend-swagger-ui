@@ -5211,7 +5211,9 @@ const attendanceImportRowSchema = z.object({
   // Zivira_HR_Client_Requirement_1A.docx §32's Phase 2 list). Optional so a
   // plain status-only row (the original Phase 1 shape) still works.
   checkInAt: z.coerce.date().optional(),
-  checkOutAt: z.coerce.date().optional()
+  checkOutAt: z.coerce.date().optional(),
+  // Dec 2026 -- the sheet's day code (FW, L, MD ...), kept so HR can compare with the original sheet.
+  workTypeCode: z.string().trim().max(10).optional()
 });
 
 companyRouter.post(
@@ -5223,22 +5225,36 @@ companyRouter.post(
     let imported = 0;
     const errors: Array<{ row: number; error: string }> = [];
 
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      try {
-        await AttendanceModel.updateOne(
-          { tenantSlug, employeeCode: row.employeeCode, attendanceDate: row.attendanceDate },
-          {
-            tenantSlug,
-            employeeCode: row.employeeCode,
-            attendanceDate: row.attendanceDate,
-            status: row.status,
-            ...(row.checkInAt ? { checkInAt: row.checkInAt } : {}),
-            ...(row.checkOutAt ? { checkOutAt: row.checkOutAt } : {})
+    // Dec 2026 -- a whole month (about 6,000 rows) at once: unknown employee codes are reported, the rest
+    // are saved with bulkWrite in blocks of 1,000 (was one updateOne per row, too slow on Render).
+    const known = new Set(
+      ((await EmployeeModel.find({ tenantSlug, employeeCode: { $in: [...new Set(rows.map((r) => r.employeeCode))] } }, { employeeCode: 1 }).lean()) as any[]).map((e) => e.employeeCode)
+    );
+    const ops: any[] = [];
+    rows.forEach((row, i) => {
+      if (!known.has(row.employeeCode)) { errors.push({ row: i + 1, error: `Employee code ${row.employeeCode} not found` }); return; }
+      ops.push({
+        updateOne: {
+          filter: { tenantSlug, employeeCode: row.employeeCode, attendanceDate: row.attendanceDate },
+          update: {
+            $set: {
+              tenantSlug,
+              employeeCode: row.employeeCode,
+              attendanceDate: row.attendanceDate,
+              status: row.status,
+              ...(row.checkInAt ? { checkInAt: row.checkInAt } : {}),
+              ...(row.checkOutAt ? { checkOutAt: row.checkOutAt } : {}),
+              ...(row.workTypeCode ? { workTypeCode: row.workTypeCode.toUpperCase() } : {})
+            }
           },
-          { upsert: true }
-        );
-        imported++;
+          upsert: true
+        }
+      });
+    });
+    for (let i = 0; i < ops.length; i += 1000) {
+      try {
+        const r = await AttendanceModel.bulkWrite(ops.slice(i, i + 1000), { ordered: false });
+        imported += (r.upsertedCount ?? 0) + (r.matchedCount ?? 0);
       } catch (err) {
         errors.push({ row: i + 1, error: err instanceof Error ? err.message : "Unknown error" });
       }
