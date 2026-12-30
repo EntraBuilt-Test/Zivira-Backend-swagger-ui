@@ -23,6 +23,7 @@ import { AttendanceModel } from "../models/attendance.model.js";
 import { HolidayModel } from "../models/holiday.model.js";
 import { LeaveApplicationModel } from "../models/leave-application.model.js";
 import { audit } from "../utils/audit.js";
+import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
 
 export const payrollOverviewRouter = Router();
 
@@ -407,6 +408,66 @@ payrollOverviewRouter.get(
     const curCodes = new Set(rows.map((r: any) => r.employeeCode));
     const droppedOut = (prev as any[]).filter((p) => !curCodes.has(p.employeeCode)).map((p) => ({ ...who2(by.get(p.employeeCode), p.employeeCode), prevNet: n(p.netPay) }));
     res.json({ data: { month, previousMonth: shift(month, -1), rows, droppedOut } });
+  })
+);
+
+// ---- Verify: Salary Statement (greytHR "Quick Statement", Dec 2026) ----
+// One row per employee for the month with every earning / deduction column. Basic and HRA come from the
+// payroll row; the rest of the allowance is split across the CTC components (Education, Medical, Uniform,
+// Bonus, LTA, Supplementary) in the CTC's proportions, after Loss of Pay. Summary = this month vs previous.
+payrollOverviewRouter.get(
+  "/statement",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month);
+    const prevMonth = shift(month, -1);
+    const [runs, prev, emps, ctcs] = await Promise.all([
+      PayrollRunModel.find({ tenantSlug, month }).lean(),
+      PayrollRunModel.find({ tenantSlug, month: prevMonth }).lean(),
+      EmployeeModel.find({ tenantSlug }, { employeeCode: 1, name: 1, designation: 1, territory: 1, division: 1, joinDate: 1, employmentStatus: 1, officeStaff: 1, status: 1 }).lean(),
+      EmployeeCtcModel.find({ tenantSlug, version: "CURRENT" }).lean()
+    ]);
+    const by = new Map((emps as any[]).map((e) => [e.employeeCode, e]));
+    const ctcBy = new Map((ctcs as any[]).map((c) => [c.employeeCode, c]));
+    const prevBy = new Map((prev as any[]).map((p) => [p.employeeCode, p]));
+    const PARTS = ["edu", "medical", "uniform", "bonus", "lta", "supplementary"] as const;
+    const r2 = (x: number) => Math.round(x * 100) / 100;
+    const deductionsOf = (r: any) => n(r.pfEmployee) + n(r.esiEmployee) + n(r.professionalTax) + n(r.estimatedTax) + n(r.loanDeduction);
+    const grossPaidOf = (r: any) => n(r.grossEarnings) - n(r.lwpDeduction) + n(r.arrears) + n(r.incentive) + n(r.otAmount);
+    const rows = (runs as any[]).map((r) => {
+      const e: any = by.get(r.employeeCode) || {};
+      const g = n(r.grossEarnings);
+      const ratio = g > 0 ? Math.max(0, (g - n(r.lwpDeduction)) / g) : 1;
+      const allowance = n(r.allowance) * ratio;
+      const c: any = ctcBy.get(r.employeeCode);
+      const partTotal = c ? PARTS.reduce((s, k) => s + n(c[k]), 0) : 0;
+      const parts: Record<string, number> = {};
+      let used = 0;
+      PARTS.forEach((k, i) => {
+        const v = partTotal > 0 ? (i === PARTS.length - 1 ? allowance - used : r2(allowance * (n(c[k]) / partTotal))) : 0;
+        parts[k] = r2(v); used += parts[k];
+      });
+      const otherAllowance = partTotal > 0 ? 0 : r2(allowance);
+      const p: any = prevBy.get(r.employeeCode);
+      return {
+        employeeCode: r.employeeCode, name: e.name ?? r.employeeCode, designation: e.designation ?? "", territory: e.territory ?? "",
+        division: e.officeStaff ? "HO" : (e.division ?? ""), employmentStatus: e.employmentStatus ?? "", joinDate: e.joinDate ?? null,
+        workingDays: n(r.workingDays), lopDays: n(r.lwpDays), effectiveDays: Math.max(0, n(r.workingDays) - n(r.lwpDays)),
+        basic: r2(n(r.basic) * ratio), hra: r2(n(r.hra) * ratio), ...parts, otherAllowance,
+        arrears: n(r.arrears), incentive: n(r.incentive), ot: n(r.otAmount), lopAmount: n(r.lwpDeduction),
+        gross: r2(grossPaidOf(r)),
+        pf: n(r.pfEmployee), esi: n(r.esiEmployee), profTax: n(r.professionalTax), incomeTax: n(r.estimatedTax), loan: n(r.loanDeduction),
+        totalDeductions: r2(deductionsOf(r)), reimbursement: n(r.reimbursement), netPay: n(r.netPay), status: r.status,
+        prevNetPay: p ? n(p.netPay) : null
+      };
+    }).sort((a, b) => String(a.employeeCode).localeCompare(String(b.employeeCode), undefined, { numeric: true }));
+    const sum = (list: any[], f: (r: any) => number) => r2(list.reduce((s, r) => s + f(r), 0));
+    const summary = {
+      month, previousMonth: prevMonth,
+      current: { employees: runs.length, gross: sum(runs as any[], grossPaidOf), deductions: sum(runs as any[], deductionsOf), net: sum(runs as any[], (r) => n(r.netPay)) },
+      previous: { employees: prev.length, gross: sum(prev as any[], grossPaidOf), deductions: sum(prev as any[], deductionsOf), net: sum(prev as any[], (r) => n(r.netPay)) }
+    };
+    res.json({ data: { summary, rows } });
   })
 );
 
