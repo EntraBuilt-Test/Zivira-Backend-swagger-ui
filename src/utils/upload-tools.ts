@@ -50,6 +50,10 @@ type Tool = {
   allOrNothing?: boolean;
   /** columns / mandatory (yellow) columns / sheet name of the downloadable Excel format file. */
   templateHeaders?: string[]; templateMandatory?: string[]; templateSheet?: string;
+  /** Dec 2026 -- a file that is not one-row-per-record (e.g. the CTC revision card): turns the workbook into header + rows. */
+  parse?: (buf: Buffer) => { headers: string[]; rows: Raw[]; sheetNote?: string };
+  /** Dec 2026 -- own Excel format file instead of a header row. */
+  template?: () => Promise<Buffer>;
   /** "Deactivate Existing ... List" -- deactivates all active rows before the upload re-activates the uploaded ones; returns how many were deactivated. */
   deactivate?: (tenant: string) => Promise<number>;
   load: (tenant: string, opts?: UploadOpts) => Promise<Ctx>;
@@ -800,6 +804,8 @@ const loginFilter = (tenant: string, codes: string[]) => {
 const hrEmployeeMaster: Tool = {
   key: "hr-employee-master", title: "HR Employee Master Upload", group: "Upload",
   headers: ["Employeecode", "EmployeeName", "Date of Birth", "emailid", "mobilecontactnumber", "division", "rolename", "joindate", "address1", "landmark", "location", "city", "State name", "country", "postalcode", "HQ /Territory", "Employee Status", "Reporting Manager Code", "Gender"],
+  // Dec 2026 (HR): reporting managers are set in ONE place only - the Reporting Managers upload / Organogram.
+  templateHeaders: ["Employeecode", "EmployeeName", "Date of Birth", "emailid", "mobilecontactnumber", "division", "rolename", "joindate", "address1", "landmark", "location", "city", "State name", "country", "postalcode", "HQ /Territory", "Employee Status", "Gender"],
   required: ["Employeecode", "EmployeeName", "rolename", "HQ /Territory"],
   dateHeaders: ["Date of Birth", "joindate"], templateSheet: "Employee",
   aliases: A({ "Employee Code": "Employeecode", "Emp Code": "Employeecode", "Employee Name": "EmployeeName", "Name": "EmployeeName", "DOB": "Date of Birth", "Email": "emailid", "Email ID": "emailid", "Mobile": "mobilecontactnumber", "Mobile Number": "mobilecontactnumber", "Designation": "rolename", "Role": "rolename", "DOJ": "joindate", "Date of Joining": "joindate", "State": "State name", "Pincode": "postalcode", "HQ": "HQ /Territory", "Territory": "HQ /Territory", "Status": "Employee Status" }),
@@ -836,7 +842,9 @@ const hrEmployeeMaster: Tool = {
     const statusRaw = g("Employee Status").trim() || (EMPLOYMENT_STATUS[lc(l1)] ? l1 : "");
     const employmentStatus = statusRaw ? EMPLOYMENT_STATUS[lc(statusRaw)] : undefined;
     if (statusRaw && !employmentStatus) warnings.push(`Employee Status "${statusRaw}" not recognised (use Confirmed / Probation / Trainee) - not saved`);
-    const mgrCodeRaw = g("Reporting Manager Code").trim() || (l1 && !EMPLOYMENT_STATUS[lc(l1)] ? l1 : "");
+    // Dec 2026 -- managers come only from the Reporting Managers upload; a manager column here is ignored.
+    if (g("Reporting Manager Code").trim() || (l1 && !EMPLOYMENT_STATUS[lc(l1)])) warnings.push("Reporting manager in this file is ignored - set managers with Bulk Upload > Reporting Managers (or the Organogram)");
+    const mgrCodeRaw = "";
     let mgrCode: string | null = null;
     if (mgrCodeRaw) {
       const hit = ctx.byCode.get(codeKey(mgrCodeRaw));
@@ -898,6 +906,8 @@ const hrCtc: Tool = {
   headers: ["Employee Code", "Employee Name", "Region", "Salary From", ...CTC_PARTS.map(([h]) => h), "Revision From", ...CTC_PARTS.map(([h]) => `New ${h}`)],
   required: ["Employee Code", "Gross Monthly"],
   dateHeaders: ["Salary From", "Revision From"], templateSheet: "CTC",
+  // Dec 2026 (HR): the CTC file goes up to Total CTC; revisions have their own upload (CTC Revision card).
+  templateHeaders: ["Employee Code", "Employee Name", "Region", "Salary From", ...CTC_PARTS.map(([h]) => h)],
   aliases: A({ "Emp Code": "Employee Code", "Employeecode": "Employee Code", "Supplimentary Allowance": "Supplementary Allowance", "New Supplimentary Allowance": "New Supplementary Allowance" }),
   note: "Key = Employee Code (must already exist). Current salary + optional revision ('New ...' columns, 'Revision From' date). Creates the payroll salary structures too.",
   async load(tenant) { return loadEmployees(tenant); },
@@ -949,14 +959,114 @@ const hrCtc: Tool = {
       if (v.revision) {
         await upsert(EmployeeCtcModel, { tenantSlug: tenant, employeeCode: v.code, version: "REVISION" }, { ...v.revision, label: `Revision from ${dmy(v.revisionFrom)}`, region: v.region, effectiveFrom: v.revisionFrom });
         await structureOf(v.code, v.revision, v.revisionFrom);
-      } else {
-        await EmployeeCtcModel.deleteOne({ tenantSlug: tenant, employeeCode: v.code, version: "REVISION" });
       }
+      // Dec 2026 -- a CTC file without revision columns keeps the saved revision (it comes from the CTC Revision upload)
       return cur;
     });
     warnings.push({ row: 0, reason: "Payroll salary structures created / updated (monthly gross as CTC; Basic and HRA as % of it)." });
     return { ...res, warnings };
   }
+};
+
+// ── HR CTC Revision upload (Dec 2026) ───────────────────────────────────────
+// HR's salary revision card, one block per employee (blocks one under the other, any number of sheets):
+//   EMP Code | EMP Name | Revision From
+//   E0013    | JAYASANKAR L | 01/04/2026
+//            | HEADS | CURRENT | REVISED
+//            | BASIC | 34602 | 38919   ... down to TOTAL CTC
+// Each block becomes one row of the CTC tool (current salary + revision), so the same checks and saving apply.
+const REV_HEADS: [RegExp, string][] = [
+  [/^basic/, "Basic"], [/^hra/, "HRA"], [/^edu/, "Edu"], [/^med/, "Medical"], [/^uniform/, "Uniform"], [/^bonus calc/, "Bonus Calculation"], [/^bonus/, "Bonus"],
+  [/^lta calc|^lta annual/, "LTA Annual"], [/^lta/, "LTA"], [/^sup+l[ie]m[ea]ntary/, "Supplementary Allowance"], [/^gross annual/, "Gross Annual"], [/^gross monthly|^gross/, "Gross Monthly"],
+  [/^pf/, "PF"], [/^gratuity/, "Gratuity Calculation"], [/^total ctc|^ctc/, "Total CTC"]
+];
+function parseRevisionCards(buf: Buffer): { headers: string[]; rows: Raw[]; sheetNote?: string } {
+  const wb = XLSX.read(buf, { type: "buffer", cellDates: false });
+  const headers = ["Employee Code", "Employee Name", "Salary From", ...CTC_PARTS.map(([h]) => h), "Revision From", ...CTC_PARTS.map(([h]) => `New ${h}`)];
+  const rows: Raw[] = [];
+  for (const sn of wb.SheetNames) {
+    if (/how to fill|read ?me/i.test(sn)) continue;
+    const g = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[sn], { header: 1, raw: true, defval: "", blankrows: true });
+    for (let i = 0; i < g.length; i++) {
+      const cells = (g[i] || []).map((c) => lc(S(c)));
+      const ci = cells.findIndex((c) => /^emp(loyee)?\s*code$/.test(c));
+      if (ci < 0) continue;
+      const ni = cells.findIndex((c) => /^emp(loyee)?\s*name$/.test(c));
+      // the code / name / date are on the row below the label, or right of the label on the same row
+      const isLabel = (v: unknown) => /^(emp(loyee)?\s*(code|name)|heads?|current|revised|revis(ed|ion)\s*from.*|effective.*)$/.test(lc(S(v)));
+      const valueAt = (r: number, idx: number): unknown => {
+        const down = (g[r + 1] || [])[idx], right = (g[r] || [])[idx + 1];
+        if (S(down) && !isLabel(down)) return down;
+        if (S(right) && !isLabel(right)) return right;
+        return "";
+      };
+      let revFrom: unknown = "";
+      for (const r of [i, i + 1]) {
+        const idx = (g[r] || []).findIndex((c) => /revis(ed|ion)\s*from|effective/.test(lc(S(c))));
+        if (idx >= 0) { revFrom = valueAt(r, idx); break; }
+      }
+      const row: Raw = { "Employee Code": S(valueAt(i, ci)), "Employee Name": ni >= 0 ? S(valueAt(i, ni)) : "", "Revision From": revFrom };
+      // find the HEADS / CURRENT / REVISED row, then read heads until TOTAL CTC
+      let j = i + 1; let curCol = -1, revCol = -1, headCol = -1;
+      for (; j < Math.min(g.length, i + 6); j++) {
+        const r = (g[j] || []).map((c) => lc(S(c)));
+        if (r.some((c) => c === "current") && r.some((c) => /^revis/.test(c))) { curCol = r.findIndex((c) => c === "current"); revCol = r.findIndex((c) => /^revis/.test(c)); headCol = r.findIndex((c) => /^heads?$/.test(c)); break; }
+      }
+      if (curCol < 0) continue;
+      if (headCol < 0) headCol = Math.max(0, curCol - 1);
+      let grossSeen = false;
+      for (let k = j + 1; k < Math.min(g.length, j + 25); k++) {
+        const r = g[k] || [];
+        const label = lc(S(r[headCol]));
+        if (!label) continue;
+        if (/^emp(loyee)?\s*code$/.test(lc(S(r[0]))) || /^emp(loyee)?\s*code$/.test(label)) break;
+        let head = REV_HEADS.find(([re]) => re.test(label))?.[1];
+        if (!head) continue;
+        // HR's card names the annual line "GROSS MONTHLY" again: the second one is the annual gross
+        if (head === "Gross Monthly") { if (grossSeen) head = "Gross Annual"; grossSeen = true; }
+        row[head] = r[curCol] ?? ""; row[`New ${head}`] = r[revCol] ?? "";
+        if (head === "Total CTC") break;
+      }
+      if (S(row["Employee Code"]) || S(row["Employee Name"])) rows.push(row);
+    }
+  }
+  return { headers, rows, sheetNote: rows.length ? `Read ${rows.length} salary card(s).` : "No salary card found - each card needs an 'EMP Code' cell and a HEADS / CURRENT / REVISED row." };
+}
+async function revisionTemplate(): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet("CTC_Revision");
+  ws.columns = [{ width: 14 }, { width: 34 }, { width: 16 }, { width: 16 }];
+  const heads = ["BASIC", "HRA", "EDU", "MED", "UNIFORM", "BONUS", "LTA", "SUPPLIMENTARY ALLOWANCE", "GROSS MONTHLY", "GROSS ANNUAL", "PF CALCULATION", "GRATUITY CALCULATION", "BONUS CALCULATION", "LTA CALCULATION", "TOTAL CTC"];
+  const border = { top: { style: "thin" }, left: { style: "thin" }, bottom: { style: "thin" }, right: { style: "thin" } } as any;
+  for (let b = 0; b < 3; b++) {   // three empty cards; copy a card (19 rows) for more employees
+    const top = ws.rowCount + (b ? 2 : 1);
+    ws.getRow(top).values = ["EMP Code", "EMP Name", "Revision From"];
+    ws.getRow(top + 1).values = ["", "", ""];
+    ws.getRow(top + 2).values = ["", "HEADS", "CURRENT", "REVISED"];
+    heads.forEach((h, i) => { ws.getRow(top + 3 + i).values = ["", h, "", ""]; });
+    for (let r = top; r <= top + 2 + heads.length; r++) for (let c = 1; c <= 4; c++) ws.getRow(r).getCell(c).border = border;
+    [top, top + 2].forEach((r) => { ws.getRow(r).font = { bold: true }; });
+    ["A", "B", "C"].forEach((col) => { ws.getCell(`${col}${top + 1}`).fill = { type: "pattern", pattern: "solid", fgColor: { argb: YELLOW } }; });
+    ws.getCell(`C${top + 1}`).numFmt = "@";
+    [top + 3 + 8, top + 3 + 9, top + 3 + 14].forEach((r) => { ws.getRow(r).font = { bold: true }; });
+  }
+  const n = wb.addWorksheet("How to fill");
+  n.columns = [{ width: 120 }];
+  ["One card per employee, one under the other (leave one empty row between cards). Copy a card for more employees.",
+   "Yellow cells: EMP Code (e.g. E0013), EMP Name, Revision From (date the revised salary starts, dd/mm/yyyy).",
+   "CURRENT = salary before the revision, REVISED = new salary. Monthly lines: Basic to Gross Monthly. Annual lines: Gross Annual, PF, Gratuity, Bonus, LTA Calculation, Total CTC.",
+   "Upload in HR portal > Bulk Upload > CTC Revision. The employee must already exist. Payroll uses the revised salary from 'Revision From'."
+  ].forEach((t) => n.addRow([t]));
+  n.getRow(1).font = { bold: true };
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+const hrCtcRevision: Tool = {
+  ...hrCtc,
+  key: "hr-ctc-revision", title: "HR CTC Revision Upload (salary card)",
+  templateHeaders: undefined, templateSheet: "CTC_Revision",
+  note: "Salary revision cards (EMP Code, EMP Name, Revision From, HEADS / CURRENT / REVISED down to TOTAL CTC). Each card saves the current salary and the revision from its date.",
+  parse: parseRevisionCards,
+  template: revisionTemplate
 };
 
 // ── HR Reporting Managers upload (Organogram, Dec 2026) ───────────────────
@@ -1103,7 +1213,7 @@ const hrLeaveEntitlement: Tool = {
   }
 };
 
-export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster, hrCtc, hrReporting, hrLeaveEntitlement];
+export const TOOLS: Tool[] = [listedDoctor, chemist, despatchTool("SAMPLE"), despatchTool("INPUT"), target, salesforce, stockist, product, productRate, slide, holiday, leave, hrEmployeeMaster, hrCtc, hrCtcRevision, hrReporting, hrLeaveEntitlement];
 export const getTool = (key: string) => TOOLS.find((t) => t.key === key);
 
 // ── file parsing (server) ─────────────────────────────────────────────────
@@ -1159,6 +1269,7 @@ async function buildSheet(sheet: string, headers: string[], mandatory: string[],
 export const knownHeaders = (tool: Tool) => new Set([...tool.headers.map(norm), ...(tool.templateHeaders || []).map(norm), ...Object.keys(tool.aliases || {}), ...(GENERATE_COLUMNS[tool.key] || []).map((c) => norm(c.label))]);
 
 export async function templateWorkbook(tool: Tool, tenant: string, opts: UploadOpts = {}): Promise<Buffer> {
+  if (tool.template) return tool.template();
   const headers = tool.templateHeaders || tool.headers;
   const mandatory = tool.templateMandatory || tool.required;
   const sheet = tool.sheetName || tool.templateSheet || "Upload";

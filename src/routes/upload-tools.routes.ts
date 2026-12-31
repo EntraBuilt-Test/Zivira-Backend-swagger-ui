@@ -45,7 +45,11 @@ function optsOf(req: any): UploadOpts {
 
 type Input = { fileName: string; headers: string[]; rows: Record<string, unknown>[]; sheetNote?: string; fileError?: string };
 // rows from a multipart file (server parse) or from JSON { headers, rows } (client parse)
-function inputOf(req: any, sheetName?: string, known?: Set<string>): Input {
+function inputOf(req: any, sheetName?: string, known?: Set<string>, parse?: (buf: Buffer) => { headers: string[]; rows: Record<string, unknown>[]; sheetNote?: string }): Input {
+  if (req.file && parse) {
+    try { return { fileName: req.file.originalname, ...parse(req.file.buffer) }; }
+    catch (e) { throw new HttpError(400, `Could not read the file: ${e instanceof Error ? e.message : String(e)}`); }
+  }
   if (req.file) {
     try { return { fileName: req.file.originalname, ...parseBuffer(req.file.buffer, sheetName, known) }; }
     catch (e) {
@@ -190,7 +194,7 @@ uploadToolsRouter.get("/:key/uploads/:id/not-uploaded", asyncHandler(async (req,
 
 uploadToolsRouter.post("/:key/validate", upload.single("file"), asyncHandler(async (req, res) => {
   const tool = toolOr404(req.params.key);
-  const inp = inputOf(req, tool.sheetName, LOGGED_TOOLS.has(tool.key) ? knownHeaders(tool) : undefined);
+  const inp = inputOf(req, tool.sheetName, LOGGED_TOOLS.has(tool.key) ? knownHeaders(tool) : undefined, tool.parse);
   if (inp.fileError) return res.json({ data: { fileName: inp.fileName, headers: tool.headers, fileErrors: [inp.fileError], total: 0, valid: 0, invalid: 0, errors: [], errorsTotal: 0, warnings: [], preview: [] } });
   const { out } = await validateRows(tool, req.auth!.tenantSlug!, inp.headers, inp.rows, 50, optsOf(req));
   if (inp.sheetNote) out.warnings.unshift({ row: 0, reason: inp.sheetNote });
@@ -199,7 +203,7 @@ uploadToolsRouter.post("/:key/validate", upload.single("file"), asyncHandler(asy
 
 uploadToolsRouter.post("/:key/import", upload.single("file"), asyncHandler(async (req, res) => {
   const tool = toolOr404(req.params.key);
-  const inp = inputOf(req, tool.sheetName, LOGGED_TOOLS.has(tool.key) ? knownHeaders(tool) : undefined);
+  const inp = inputOf(req, tool.sheetName, LOGGED_TOOLS.has(tool.key) ? knownHeaders(tool) : undefined, tool.parse);
   const who = await whoIs(req);
   if (inp.fileError) {
     const logId = LOGGED_TOOLS.has(tool.key) ? await logUpload(tool.key, req.auth!.tenantSlug!, who, inp.fileName, { total: 0, inserted: 0, updated: 0, failed: 0 }, null, inp.fileError) : undefined;
