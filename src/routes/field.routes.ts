@@ -333,7 +333,8 @@ fieldRouter.get("/home-stats", asyncHandler(async (req, res) => {
   const sales = {
     month: block([thisYm], monthName(thisYm)),
     quarter: block(qMonths, `Q${qIdx + 1} (${monthName(qMonths[0]).slice(0, 3)} - ${monthName(qMonths[2]).slice(0, 3)})`),
-    year: block(fyMonths, `FY ${fyStart}-${String(fyStart + 1).slice(2)}`),
+    // YTD = financial year start (April) up to this month
+    year: block(fyMonths.slice(0, fyMonths.indexOf(thisYm) + 1), `YTD (Apr ${fyStart} - ${monthName(thisYm).slice(0, 3)} ${thisYm.slice(0, 4)})`),
     hq, source: salesSource
   };
 
