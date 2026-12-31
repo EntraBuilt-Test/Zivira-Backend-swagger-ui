@@ -867,7 +867,8 @@ const hrEmployeeMaster: Tool = {
         gender: gender ? titleCase(gender) : "",
         address1: g("address1").replace(/\s*\n\s*/g, ", ").replace(/\s*,(\s*,)+/g, ",").replace(/,\s*$/, "").trim(), landmark: g("landmark").trim(), location: g("location").trim(),
         city: g("city").trim(), state: stateOf(g("State name")), country: g("country").trim() ? titleCase(g("country").trim()) : "",
-        postalCode: g("postalcode").replace(/\.0+$/, "").trim()
+        postalCode: g("postalcode").replace(/\.0+$/, "").trim(),
+        ctcJson: g(CTC_JSON_COL)
       }
     };
   },
@@ -891,9 +892,148 @@ const hrEmployeeMaster: Tool = {
       return r;
     });
     if (loginsCreated) warnings.push({ row: 0, reason: `${loginsCreated} new login account(s) created (username = employee code, standard password)` });
+    // Dec 2026 -- salaries from the master sheet's CTC tab (matched to these rows by code or name in parse)
+    const withCtc = items.filter((it) => it.value.ctcJson);
+    if (withCtc.length) {
+      const ctx2 = await loadEmployees(tenant);
+      const ok: { row: number; value: any }[] = [];
+      for (const it of withCtc) {
+        let raw: Raw = {};
+        try { raw = JSON.parse(it.value.ctcJson); } catch { continue; }
+        raw["Employee Code"] = it.value.code;
+        const byNorm = new Map(Object.entries(raw).map(([k, v]) => [norm(k), v]));
+        const gg: Getter = (h) => { const v = byNorm.get(norm(h)); if (typeof v === "number" && /from$/i.test(h)) { const d = parseDate(v).date; return d ? dmy(d) : S(v); } return S(v); };
+        const c = hrCtc.check(gg, ctx2, it.row);
+        if (c.errors.length) warnings.push({ row: it.row, reason: `salary not saved - ${c.errors.map((e) => `${e.field}: ${e.reason}`).join("; ")}` });
+        else ok.push({ row: it.row, value: c.value });
+      }
+      if (ok.length) {
+        const r = await hrCtc.apply(tenant, ok, ctx2);
+        for (const e of r.errors) warnings.push({ row: e.row, reason: `salary not saved - ${(e as any).reason ?? (e as any).message ?? "error"}` });
+        warnings.push({ row: 0, reason: `CTC tab: salary saved for ${ok.length - r.errors.length} employee(s)` });
+      }
+    }
     return { ...res, warnings };
-  }
+  },
+  parse: (buf) => parseMasterWithCtc(buf),
+  template: () => masterTemplate()
 };
+
+// ── Employee Master + CTC tab (Dec 2026) ─────────────────────────────────────
+// HR's master workbook has an Employee tab and a CTC tab. The CTC tab is read too: first block BASIC ... TOTAL CTC =
+// current salary; a second block (after an "Appraisal / Revision ... (2026)" date column) = revision from that date.
+// A CTC row is matched to an Employee row by employee code, else by exactly one equal name. Its values ride along
+// on the employee row (CTC_JSON_COL) and are saved after the employees (same checks as the CTC upload).
+const CTC_JSON_COL = "zz ctc json";
+const CTC_HEAD: [RegExp, string][] = [
+  [/^basic/, "Basic"], [/^hra/, "HRA"], [/^edu/, "Edu"], [/^med/, "Medical"], [/^uniform/, "Uniform"], [/^bonus\s*calc/, "Bonus Calculation"], [/^bonus/, "Bonus"],
+  [/^lta\s*(calc|annual)/, "LTA Annual"], [/^lta/, "LTA"], [/^sup+l[ie]m[ea]ntary/, "Supplementary Allowance"], [/^gross\s*annual/, "Gross Annual"], [/^gross/, "Gross Monthly"],
+  [/^pf/, "PF"], [/^gratuity/, "Gratuity Calculation"], [/^total\s*ctc/, "Total CTC"]
+];
+function ctcDate(v: unknown, header: string): unknown {
+  if (typeof v === "number") return v;
+  const s = S(v); if (!s) return "";
+  const m = s.match(/^(\d{1,2})\s*(st|nd|rd|th)?\s+([A-Za-z]{3,9})$/);   // "1st April" -> year from the column title, e.g. "(2026)"
+  if (m) { const y = (header.match(/(20\d{2})/) || [])[1] || String(new Date().getUTCFullYear()); return `${m[1]} ${m[3]} ${y}`; }
+  return s;
+}
+export function readCtcSheet(grid: unknown[][]): Raw[] {
+  let at = -1;
+  for (let i = 0; i < Math.min(grid.length, 10); i++) { const r = (grid[i] || []).map((c) => lc(c)); if (r.filter((c) => /^(basic|hra|gross monthly|total ctc)/.test(c)).length >= 3) { at = i; break; } }
+  if (at < 0) return [];
+  const hdr = (grid[at] || []).map((c) => S(c));
+  type Col = { idx: number; head: string; rev: boolean };
+  const cols: Col[] = []; let nameCol = -1, regionCol = -1, dateCol = -1, codeCol = -1, rev = false;
+  const seen = new Set<string>();
+  hdr.forEach((h, idx) => {
+    const l = lc(h);
+    if (!l) return;
+    if (/^emp(loyee)?\s*(code|id)$/.test(l)) { codeCol = idx; return; }
+    if (nameCol < 0 && /emp|name/.test(l) && !CTC_HEAD.some(([re]) => re.test(l))) { nameCol = idx; return; }
+    if (/^region/.test(l)) { regionCol = idx; return; }
+    if (/apprais|revis|market|effective/.test(l)) { dateCol = idx; rev = true; seen.clear(); return; }
+    let head = CTC_HEAD.find(([re]) => re.test(l))?.[1];
+    if (!head) return;
+    if (head === "Basic" && seen.has("Basic")) { rev = true; seen.clear(); }
+    if (seen.has(head)) head = head === "LTA" ? "LTA Annual" : head === "Gross Monthly" ? "Gross Annual" : head === "Bonus" ? "Bonus Calculation" : head;
+    if (seen.has(head)) return;
+    seen.add(head); cols.push({ idx, head, rev });
+  });
+  const out: Raw[] = [];
+  for (const r of grid.slice(at + 1)) {
+    const first = nameCol >= 0 ? S((r || [])[nameCol]) : "";
+    const codeV = codeCol >= 0 ? S((r || [])[codeCol]) : /^E\d{3,5}$/i.test(first) ? first : "";
+    const name = /^E\d{3,5}$/i.test(first) ? "" : first;
+    if (!codeV && !name) continue;
+    const row: Raw = { "Employee Code": codeV.toUpperCase(), "Employee Name": name, Region: regionCol >= 0 ? S(r[regionCol]) : "" };
+    for (const c of cols) row[c.rev ? `New ${c.head}` : c.head] = (r || [])[c.idx] ?? "";
+    row["Revision From"] = dateCol >= 0 ? ctcDate((r || [])[dateCol], hdr[dateCol]) : "";
+    const has = (k: string) => S(row[k]) !== "" && Number(String(row[k]).replace(/,/g, "")) > 0;
+    // only the revised block filled (e.g. new rows): that is the salary, from its date
+    if (!has("Gross Monthly") && has("New Gross Monthly")) {
+      for (const [h] of CTC_PARTS) { row[h] = row[`New ${h}`]; row[`New ${h}`] = ""; }
+      row["Salary From"] = row["Revision From"]; row["Revision From"] = "";
+    }
+    // a revision block with no numbers is no revision
+    if (!has("New Gross Monthly")) { for (const [h] of CTC_PARTS) delete row[`New ${h}`]; delete row["Revision From"]; }
+    out.push(row);
+  }
+  return out;
+}
+function parseMasterWithCtc(buf: Buffer): { headers: string[]; rows: Raw[]; sheetNote?: string } {
+  const base = parseBuffer(buf, undefined, knownHeaders(hrEmployeeMaster));
+  const wb = XLSX.read(buf, { type: "buffer", cellDates: false });
+  const ctcName = wb.SheetNames.find((n) => /ctc|salary/i.test(n));
+  if (!ctcName) return base;
+  const grid = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[ctcName], { header: 1, raw: true, defval: "", blankrows: false });
+  const ctcRows = readCtcSheet(grid);
+  const codeOf = (r: Raw) => codeKey(r["Employeecode"] ?? r["Employee Code"] ?? r["Emp Code"] ?? "");
+  const nameOf = (r: Raw) => nm(r["EmployeeName"] ?? r["Employee Name"] ?? r["Name"] ?? "");
+  const byCode = new Map<string, Raw>(); const byName = new Map<string, Raw[]>();
+  for (const r of base.rows) { const c = codeOf(r); if (c) byCode.set(c, r); const n = nameOf(r); if (n) byName.set(n, [...(byName.get(n) || []), r]); }
+  const unmatched: string[] = []; const loose: string[] = []; let matched = 0;
+  // names are written a little differently in the two tabs ("KIRAN LAL" / "KIRANLAL T K"): after an exact match, try the
+  // name without spaces, then one name starting with the other (at least 5 letters) - only when exactly one employee fits
+  const flat = (v: unknown) => nm(v).replace(/ /g, "");
+  const empRows = base.rows.filter((r) => nameOf(r));
+  const used = new Set<Raw>();
+  for (const c of ctcRows) {
+    let hit: Raw | undefined = c["Employee Code"] ? byCode.get(codeKey(c["Employee Code"])) : undefined;
+    const cn = S(c["Employee Name"]);
+    if (!hit && cn) { const list = byName.get(nm(cn)) || []; if (list.length === 1) hit = list[0]; }
+    if (!hit && cn) {
+      const f = flat(cn);
+      let list = empRows.filter((r) => flat(nameOf(r)) === f);
+      if (!list.length && f.length >= 5) list = empRows.filter((r) => { const e = flat(nameOf(r)); return e.length >= 5 && (e.startsWith(f) || f.startsWith(e)); });
+      if (list.length === 1 && !used.has(list[0])) { hit = list[0]; loose.push(`${cn} = ${S(hit["EmployeeName"] ?? hit["Employee Name"])}`); }
+    }
+    if (!hit || used.has(hit)) { unmatched.push(S(c["Employee Code"]) || cn); continue; }
+    used.add(hit); hit[CTC_JSON_COL] = JSON.stringify(c); matched++;
+  }
+  const note = `CTC tab '${ctcName}': ${matched} salary row(s) matched to employees${loose.length ? ` (${loose.length} by a close name - check: ${loose.slice(0, 15).join("; ")}${loose.length > 15 ? " ..." : ""})` : ""}${unmatched.length ? `; ${unmatched.length} not matched (name not found once in the Employee tab): ${unmatched.slice(0, 20).join(", ")}${unmatched.length > 20 ? " ..." : ""}` : ""}.`;
+  return { headers: base.headers, rows: base.rows, sheetNote: [base.sheetNote, note].filter(Boolean).join(" ") };
+}
+async function masterTemplate(): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  const add = (name: string, headers: string[], mandatory: string[], dates: string[]) => {
+    const ws = wb.addWorksheet(name); ws.addRow(headers);
+    headers.forEach((h, i) => {
+      const c = ws.getRow(1).getCell(i + 1); c.font = { bold: true };
+      if (mandatory.includes(h)) c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: YELLOW } };
+      ws.getColumn(i + 1).width = Math.max(14, h.length + 3);
+      if (dates.includes(h)) ws.getColumn(i + 1).numFmt = "@";
+    });
+  };
+  add("Employee", hrEmployeeMaster.templateHeaders!, hrEmployeeMaster.required, hrEmployeeMaster.dateHeaders);
+  add("CTC", ["Employee Code", "Employee Name", "Region", ...CTC_PARTS.map(([h]) => h)], ["Employee Code", "Gross Monthly"], []);
+  const n = wb.addWorksheet("How to fill"); n.columns = [{ width: 120 }];
+  ["Employee tab: one row per employee. Yellow = required. Empty cells never delete existing data.",
+   "CTC tab (optional): the salary of the same employees, one row each (Employee Code or the exact name from the Employee tab), Basic ... Total CTC.",
+   "HR's own master sheet works as it is: its CTC tab is read by name, and the 'Appraisal / Market Correction' columns are saved as the revision from that date.",
+   "Reporting managers are not set here: use Bulk Upload > Reporting Managers (or the Organogram). Salary revisions for single people: Bulk Upload > CTC Revision."
+  ].forEach((t) => n.addRow([t]));
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
 
 // ── HR CTC / salary upload (HR portal, Dec 2026) ──────────────────────────
 // One row per employee: the CURRENT salary breakup and, optionally, the
@@ -967,6 +1107,17 @@ const hrCtc: Tool = {
     return { ...res, warnings };
   }
 };
+
+// Dec 2026 -- HR profile "Add / Edit CTC": one employee, same checks and saving as the CTC upload.
+export async function saveEmployeeCtcFromForm(tenant: string, raw: Raw): Promise<{ errors: string[] }> {
+  const ctx = await loadEmployees(tenant);
+  const byNorm = new Map(Object.entries(raw).map(([k, v]) => [norm(k), v]));
+  const g: Getter = (h) => S(byNorm.get(norm(h)));
+  const c = hrCtc.check(g, ctx, 1);
+  if (c.errors.length) return { errors: c.errors.map((e) => `${e.field}: ${e.reason}`) };
+  const r = await hrCtc.apply(tenant, [{ row: 1, value: c.value }], ctx);
+  return { errors: r.errors.map((e: any) => e.reason ?? e.message ?? "error") };
+}
 
 // ── HR CTC Revision upload (Dec 2026) ───────────────────────────────────────
 // HR's salary revision card, one block per employee (blocks one under the other, any number of sheets):

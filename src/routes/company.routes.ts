@@ -8,6 +8,7 @@ import { mastersRouter } from "./masters.routes.js";
 import { uploadsRouter } from "./uploads.routes.js";
 import { cached, clearCache } from "../utils/ttl-cache.js";
 import { uploadToolsRouter } from "./upload-tools.routes.js";
+import { saveEmployeeCtcFromForm } from "../utils/upload-tools.js";
 import { infoAdminRouter } from "./info.routes.js";
 import { mailRouter } from "./mail.routes.js";
 import { erpRouter } from "./erp.routes.js";
@@ -904,6 +905,40 @@ companyRouter.get(
   asyncHandler(async (req, res) => {
     const code = String(req.params.employeeCode).trim();
     const rows = await EmployeeCtcModel.find({ tenantSlug: req.auth!.tenantSlug!, employeeCode: { $in: [code, code.toUpperCase()] } }).sort({ version: 1 }).lean();
+    res.json({ data: rows.map(serializeDocument) });
+  })
+);
+
+// Dec 2026 -- HR profile "Add / Edit CTC" (one employee): current salary and optional revision, saved exactly like the
+// CTC upload (EmployeeCtc + payroll salary structure). Body: { current: {Basic: n, ...}, salaryFrom?, revision?: {...}, revisionFrom?, region? }
+companyRouter.put(
+  "/employees/:employeeCode/ctc",
+  hrOnly,
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.employeeCode).trim();
+    const body = z.object({
+      current: z.record(z.union([z.number(), z.string()])),
+      salaryFrom: z.string().optional(),
+      revision: z.record(z.union([z.number(), z.string()])).nullable().optional(),
+      revisionFrom: z.string().optional(),
+      region: z.string().optional(),
+      removeRevision: z.boolean().optional()
+    }).parse(req.body);
+    const raw: Record<string, unknown> = { "Employee Code": code, Region: body.region ?? "", "Salary From": body.salaryFrom ?? "", "Revision From": body.revision ? body.revisionFrom ?? "" : "" };
+    for (const [k, v] of Object.entries(body.current)) raw[k] = v;
+    if (body.revision) for (const [k, v] of Object.entries(body.revision)) raw[`New ${k}`] = v;
+    const r = await saveEmployeeCtcFromForm(tenantSlug, raw);
+    if (r.errors.length) throw new HttpError(400, r.errors.join("; "));
+    if (!body.revision && body.removeRevision) {
+      const old = (await EmployeeCtcModel.findOne({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] }, version: "REVISION" }).lean()) as any;
+      if (old) {
+        await EmployeeCtcModel.deleteOne({ _id: old._id });
+        if (old.effectiveFrom) await SalaryStructureModel.deleteMany({ tenantSlug, employeeCode: old.employeeCode, effectiveFrom: old.effectiveFrom });
+      }
+    }
+    await audit("EMPLOYEE_CTC_SAVED", "EmployeeCtc", undefined, { tenantSlug, employeeCode: code, withRevision: Boolean(body.revision) });
+    const rows = await EmployeeCtcModel.find({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] } }).sort({ version: 1 }).lean();
     res.json({ data: rows.map(serializeDocument) });
   })
 );
