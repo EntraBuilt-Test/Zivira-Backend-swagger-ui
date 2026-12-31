@@ -843,7 +843,7 @@ const hrEmployeeMaster: Tool = {
     const employmentStatus = statusRaw ? EMPLOYMENT_STATUS[lc(statusRaw)] : undefined;
     if (statusRaw && !employmentStatus) warnings.push(`Employee Status "${statusRaw}" not recognised (use Confirmed / Probation / Trainee) - not saved`);
     // Dec 2026 -- managers come only from the Reporting Managers upload; a manager column here is ignored.
-    if (g("Reporting Manager Code").trim() || (l1 && !EMPLOYMENT_STATUS[lc(l1)])) warnings.push("Reporting manager in this file is ignored - set managers with Bulk Upload > Reporting Managers (or the Organogram)");
+    if (g("Reporting Manager Code").trim() || (l1 && !EMPLOYMENT_STATUS[lc(l1)])) warnings.push("Reporting manager in this file is ignored - set managers in Add Employee / Edit details or on the Organogram");
     const mgrCodeRaw = "";
     let mgrCode: string | null = null;
     if (mgrCodeRaw) {
@@ -1030,7 +1030,7 @@ async function masterTemplate(): Promise<Buffer> {
   ["Employee tab: one row per employee. Yellow = required. Empty cells never delete existing data.",
    "CTC tab (optional): the salary of the same employees, one row each (Employee Code or the exact name from the Employee tab), Basic ... Total CTC.",
    "HR's own master sheet works as it is: its CTC tab is read by name, and the 'Appraisal / Market Correction' columns are saved as the revision from that date.",
-   "Reporting managers are not set here: use Bulk Upload > Reporting Managers (or the Organogram). Salary revisions for single people: Bulk Upload > CTC Revision."
+   "Reporting managers are not set here: give them in Add Employee / Edit details, or on the Organogram. Salary revisions: Bulk Upload > CTC Revision."
   ].forEach((t) => n.addRow([t]));
   return Buffer.from(await wb.xlsx.writeBuffer());
 }
