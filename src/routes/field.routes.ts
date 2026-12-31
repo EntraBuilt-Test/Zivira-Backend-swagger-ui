@@ -274,6 +274,90 @@ async function notifyReportingManager(tenantSlug: string, employee: { employeeCo
   }
 }
 
+// Dec 2026 -- Today page dashboards: Sales (target vs sales % for the month, quarter and financial year) and
+// Coverage (today planned / met doctors, this month listed doctors met %, call average for the day and month).
+// Target = Target master (targetValue) of this employee. Sales = secondary sales value of the stockist statements of
+// the stockists in this employee's HQ (Sales > stockist statements); if none, the Primary + Secondary sales masters of the HQ.
+fieldRouter.get("/home-stats", asyncHandler(async (req, res) => {
+  const tenantSlug = req.auth!.tenantSlug!;
+  const employee: any = await getFieldProfile(req.auth!.sub);
+  const code = employee.employeeCode;
+  const now = new Date();
+  const ymOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  const thisYm = ymOf(now);
+  const fyStart = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  const fyMonths = Array.from({ length: 12 }, (_, i) => ymOf(new Date(fyStart, 3 + i, 1)));
+  const qIdx = Math.floor(fyMonths.indexOf(thisYm) / 3);
+  const qMonths = fyMonths.slice(qIdx * 3, qIdx * 3 + 3);
+  const MON = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  const monthName = (ym: string) => `${MON[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}`;
+  const num = (v: unknown) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
+  const hq = String(employee.territory || "").trim();
+  const hqRe = hq ? new RegExp(`^${hq.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") : null;
+
+  // targets
+  const targets = (await getMasterModel("targetMaster").find({ tenantSlug, employeeCode: code, monthKey: { $in: fyMonths } }).lean()) as any[];
+  const targetBy = new Map<string, number>(); for (const t of targets) targetBy.set(t.monthKey, (targetBy.get(t.monthKey) || 0) + num(t.targetValue));
+  // sales
+  const salesBy = new Map<string, number>();
+  let salesSource = "stockist statements";
+  if (hqRe) {
+    const { SalesStockistModel, StockistStatementModel, SalesProductModel } = await import("../models/erp-sales.model.js");
+    const stockists = (await SalesStockistModel.find({ tenantSlug, hq: hqRe }, { name: 1 }).lean()) as any[];
+    if (stockists.length) {
+      const [stmts, prods] = await Promise.all([
+        StockistStatementModel.find({ tenantSlug, stockistName: { $in: stockists.map((x) => x.name) }, month: { $in: fyMonths } }, { month: 1, lines: 1 }).lean() as Promise<any[]>,
+        SalesProductModel.find({ tenantSlug }, { name: 1, pts: 1 }).lean() as Promise<any[]>
+      ]);
+      const pts = new Map(prods.map((p) => [String(p.name).toLowerCase(), num(p.pts)]));
+      for (const st of stmts) {
+        const v = (st.lines || []).reduce((t: number, l: any) => t + (l.secondaryValue !== null && l.secondaryValue !== undefined ? num(l.secondaryValue) : num(l.secondary) * (pts.get(String(l.product).toLowerCase()) || 0)), 0);
+        salesBy.set(st.month, (salesBy.get(st.month) || 0) + v);
+      }
+    }
+    if (!salesBy.size) {
+      salesSource = "sales masters";
+      const names = fyMonths.map(monthName);
+      const [pri, sec] = await Promise.all([
+        getMasterModel("primarySales").find({ tenantSlug, hq: hqRe, month: { $in: names } }).lean() as Promise<any[]>,
+        getMasterModel("secondarySales").find({ tenantSlug, hq: hqRe, month: { $in: names } }).lean() as Promise<any[]>
+      ]);
+      for (const r of [...pri, ...sec]) { const ym = fyMonths[names.indexOf(r.month)]; if (ym) salesBy.set(ym, (salesBy.get(ym) || 0) + num(r.netSaleValue)); }
+    }
+  }
+  const block = (months: string[], label: string) => {
+    const target = months.reduce((t, m) => t + (targetBy.get(m) || 0), 0);
+    const sales = months.reduce((t, m) => t + (salesBy.get(m) || 0), 0);
+    return { label, target: Math.round(target), sales: Math.round(sales), pct: target > 0 ? Math.round((sales / target) * 1000) / 10 : null };
+  };
+  const sales = {
+    month: block([thisYm], monthName(thisYm)),
+    quarter: block(qMonths, `Q${qIdx + 1} (${monthName(qMonths[0]).slice(0, 3)} - ${monthName(qMonths[2]).slice(0, 3)})`),
+    year: block(fyMonths, `FY ${fyStart}-${String(fyStart + 1).slice(2)}`),
+    hq, source: salesSource
+  };
+
+  // coverage
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const notRejected = { $nin: ["REJECTED", "DRAFT"] };
+  const [listed, monthDcrs, planned] = await Promise.all([
+    DoctorModel.countDocuments({ tenantSlug, mappedEmployeeCode: code, status: "ACTIVE" }),
+    DcrModel.find({ tenantSlug, employeeCode: code, doctorId: { $exists: true, $ne: null }, visitDateOnly: { $gte: `${thisYm}-01`, $lte: `${thisYm}-31` }, status: notRejected }, { doctorId: 1, visitDateOnly: 1 }).lean() as Promise<any[]>,
+    CampaignVisitModel.find({ tenantSlug, employeeCode: code, visitDate: today, doctorId: { $ne: null }, status: { $in: ["Planned", "Completed"] } }, { doctorId: 1 }).lean() as Promise<any[]>
+  ]);
+  const todayDcrs = monthDcrs.filter((d) => d.visitDateOnly === today);
+  const metToday = new Set(todayDcrs.map((d) => String(d.doctorId)));
+  const plannedSet = new Set(planned.map((p) => String(p.doctorId)));
+  const metMonth = new Set(monthDcrs.map((d) => String(d.doctorId)));
+  const fwDays = new Set(monthDcrs.map((d) => d.visitDateOnly)).size;
+  const coverage = {
+    today: { planned: plannedSet.size, metPlanned: [...plannedSet].filter((d) => metToday.has(d)).length, met: metToday.size, calls: todayDcrs.length },
+    month: { listed, met: metMonth.size, pct: listed > 0 ? Math.round((metMonth.size / listed) * 1000) / 10 : null, calls: monthDcrs.length, fieldDays: fwDays, callAvg: fwDays > 0 ? Math.round((monthDcrs.length / fwDays) * 10) / 10 : 0 },
+    label: monthName(thisYm)
+  };
+  res.json({ data: { sales, coverage } });
+}));
+
 fieldRouter.get("/dashboard", asyncHandler(async (req, res) => {
   const tenantSlug = req.auth!.tenantSlug!;
   const employee = await getFieldProfile(req.auth!.sub);
