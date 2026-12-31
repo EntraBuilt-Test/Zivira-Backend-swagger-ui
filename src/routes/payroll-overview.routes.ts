@@ -286,29 +286,40 @@ payrollOverviewRouter.patch(
 // GET /salary-revisions/:code   -> revisions (newest first) + the salary now in force
 // POST /salary-revisions/:code  {id?, effectiveFrom YYYY-MM-DD, payoutMonth YYYY-MM, revised {basic..}, remarks, notes}
 // DELETE /salary-revisions/:code/:id (latest only)
-// Arrears: for every month from the effective month up to the month before the payout month whose payroll is already
-// approved / locked (paid with the old salary): (new gross - old gross) x paid days / days (the first month pro-rated
-// from the effective date). Paid as one arrear in the payout month; draft months simply get the new salary when re-processed.
+// Arrears: for every month from the effective month up to the month before the payout month: (new gross - old gross) x
+// paid days / days. Old gross = that month's approved / locked payroll here, or the previous salary for months paid before
+// payroll ran in this system. First month (and the joining month) pro-rated by days. Draft months are skipped (they get the
+// new salary when processed again). Paid as one arrear in the payout month.
 const REV_KEYS = ["basic", "hra", "edu", "medical", "uniform", "bonus", "lta", "supplementary", "grossMonthly", "grossAnnual", "pf", "bonusAnnual", "gratuityAnnual", "ltaAnnual", "totalCtc"] as const;
 const REV_COLS: Record<string, string> = { basic: "Basic", hra: "HRA", edu: "Edu", medical: "Medical", uniform: "Uniform", bonus: "Bonus", lta: "LTA", supplementary: "Supplementary Allowance", grossMonthly: "Gross Monthly", grossAnnual: "Gross Annual", pf: "PF", bonusAnnual: "Bonus Calculation", gratuityAnnual: "Gratuity Calculation", ltaAnnual: "LTA Annual", totalCtc: "Total CTC" };
 const partsOf = (c: any) => Object.fromEntries(REV_KEYS.map((k) => [k, n(c?.[k])])) as Record<string, number>;
 const ddmmyyyy = (d: Date | null | undefined) => (d ? `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${d.getUTCFullYear()}` : "");
 const monthOfDate = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
-async function revisionArrears(tenantSlug: string, code: string, effectiveFrom: Date, payoutMonth: string, revisedGross: number) {
+async function revisionArrears(tenantSlug: string, code: string, effectiveFrom: Date, payoutMonth: string, revisedGross: number, previousGross: number) {
   const out: { month: string; amount: number }[] = [];
   const first = monthOfDate(effectiveFrom);
   if (first >= payoutMonth) return out;
   const months: string[] = []; for (let m = first; m < payoutMonth && months.length < 24; m = shift(m, 1)) months.push(m);
-  const runs = (await PayrollRunModel.find({ tenantSlug, employeeCode: code, month: { $in: months }, status: { $ne: "DRAFT" } }).lean()) as any[];
-  for (const r of runs.sort((a, b) => a.month.localeCompare(b.month))) {
-    const wd = n(r.workingDays) || 1;
-    let ratio = Math.max(0, (wd - n(r.lwpDays)) / wd);
-    if (r.month === first && effectiveFrom.getUTCDate() > 1) {
-      const dim = new Date(Date.UTC(effectiveFrom.getUTCFullYear(), effectiveFrom.getUTCMonth() + 1, 0)).getUTCDate();
-      ratio *= (dim - effectiveFrom.getUTCDate() + 1) / dim;
-    }
-    const amount = Math.round((revisedGross - n(r.grossEarnings)) * ratio);
-    if (amount) out.push({ month: r.month, amount });
+  const [runs, emp] = await Promise.all([
+    PayrollRunModel.find({ tenantSlug, employeeCode: code, month: { $in: months } }).lean() as Promise<any[]>,
+    EmployeeModel.findOne({ tenantSlug, employeeCode: code }, { joinDate: 1 }).lean() as Promise<any>
+  ]);
+  const byMonth = new Map(runs.map((r) => [r.month, r]));
+  const join = emp?.joinDate ? new Date(emp.joinDate) : null;
+  for (const m of months) {
+    const r = byMonth.get(m);
+    // a draft month gets the new salary itself when payroll is processed again - no arrear for it
+    if (r && r.status === "DRAFT") continue;
+    const [yy, mm] = m.split("-").map(Number);
+    const dim = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+    if (join && join > new Date(Date.UTC(yy, mm - 1, dim))) continue;   // not joined yet
+    let ratio: number; let oldGross: number;
+    if (r) { const wd = n(r.workingDays) || 1; ratio = Math.max(0, (wd - n(r.lwpDays)) / wd); oldGross = n(r.grossEarnings); }
+    else { ratio = 1; oldGross = previousGross; }   // month paid before payroll ran here: paid at the previous salary
+    if (m === first && effectiveFrom.getUTCDate() > 1) ratio *= (dim - effectiveFrom.getUTCDate() + 1) / dim;
+    if (join && join.getUTCFullYear() === yy && join.getUTCMonth() === mm - 1 && join.getUTCDate() > 1 && !(m === first && effectiveFrom > join)) ratio *= (dim - join.getUTCDate() + 1) / dim;
+    const amount = Math.round((revisedGross - oldGross) * ratio);
+    if (amount) out.push({ month: m, amount });
   }
   return out;
 }
@@ -375,7 +386,7 @@ payrollOverviewRouter.post(
     const r = await saveEmployeeCtcFromForm(tenantSlug, raw);
     if (r.errors.length) throw new HttpError(400, r.errors.join("; "));
     // arrears for months already paid with the old salary
-    const months = previous.grossMonthly ? await revisionArrears(tenantSlug, code, eff, body.payoutMonth, revised.grossMonthly) : [];
+    const months = previous.grossMonthly ? await revisionArrears(tenantSlug, code, eff, body.payoutMonth, revised.grossMonthly, previous.grossMonthly) : [];
     const total = months.reduce((t, m) => t + m.amount, 0);
     if (!doc) doc = new SalaryRevisionModel({ tenantSlug, employeeCode: code });
     let arrear: any = doc.arrearId ? await ArrearModel.findById(doc.arrearId) : null;
