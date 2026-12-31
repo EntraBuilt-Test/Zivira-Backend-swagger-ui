@@ -282,6 +282,12 @@ payrollOverviewRouter.patch(
   })
 );
 
+// PF / ESI / PT of a draft row again (after its arrears change)
+async function restatOf(tenantSlug: string, row: any) {
+  const e = earnedOf(row as any);
+  applyStatutory(row, statutoryOf(await activeRuleOf(tenantSlug), e.basic, e.gross, row.month, row.grossEarnings));
+}
+
 // ---- Salary Revision (greytHR style, Dec 2026) ----
 // GET /salary-revisions/:code   -> revisions (newest first) + the salary now in force
 // POST /salary-revisions/:code  {id?, effectiveFrom YYYY-MM-DD, payoutMonth YYYY-MM, revised {basic..}, remarks, notes}
@@ -292,13 +298,20 @@ payrollOverviewRouter.patch(
 // new salary when processed again). Paid as one arrear in the payout month.
 const REV_KEYS = ["basic", "hra", "edu", "medical", "uniform", "bonus", "lta", "supplementary", "grossMonthly", "grossAnnual", "pf", "bonusAnnual", "gratuityAnnual", "ltaAnnual", "totalCtc"] as const;
 const REV_COLS: Record<string, string> = { basic: "Basic", hra: "HRA", edu: "Edu", medical: "Medical", uniform: "Uniform", bonus: "Bonus", lta: "LTA", supplementary: "Supplementary Allowance", grossMonthly: "Gross Monthly", grossAnnual: "Gross Annual", pf: "PF", bonusAnnual: "Bonus Calculation", gratuityAnnual: "Gratuity Calculation", ltaAnnual: "LTA Annual", totalCtc: "Total CTC" };
-const partsOf = (c: any) => Object.fromEntries(REV_KEYS.map((k) => [k, n(c?.[k])])) as Record<string, number>;
+const MONTHLY_KEYS = ["basic", "hra", "edu", "medical", "uniform", "bonus", "lta", "supplementary"] as const;
+// monthly gross is always the sum of the monthly parts (a stored total can be missing or stale)
+const partsOf = (c: any) => {
+  const o = Object.fromEntries(REV_KEYS.map((k) => [k, n(c?.[k])])) as Record<string, number>;
+  const sum = MONTHLY_KEYS.reduce((t, k) => t + o[k], 0);
+  if (sum > 0) { o.grossMonthly = Math.round(sum * 100) / 100; if (!o.grossAnnual) o.grossAnnual = o.grossMonthly * 12; }
+  return o;
+};
 const ddmmyyyy = (d: Date | null | undefined) => (d ? `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${d.getUTCFullYear()}` : "");
 const monthOfDate = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
-async function revisionArrears(tenantSlug: string, code: string, effectiveFrom: Date, payoutMonth: string, revisedGross: number, previousGross: number) {
-  const out: { month: string; amount: number }[] = [];
+async function revisionArrears(tenantSlug: string, code: string, effectiveFrom: Date, payoutMonth: string, revisedGross: number, previousGross: number, skipped: string[] = [], revisedBasic = 0, previousBasic = 0) {
+  const out: { month: string; amount: number; basic?: number }[] = [];
   const first = monthOfDate(effectiveFrom);
-  if (first >= payoutMonth) return out;
+  if (first >= payoutMonth) { skipped.push("the effective month is the payout month or later - no earlier months"); return out; }
   const months: string[] = []; for (let m = first; m < payoutMonth && months.length < 24; m = shift(m, 1)) months.push(m);
   const [runs, emp] = await Promise.all([
     PayrollRunModel.find({ tenantSlug, employeeCode: code, month: { $in: months } }).lean() as Promise<any[]>,
@@ -309,17 +322,17 @@ async function revisionArrears(tenantSlug: string, code: string, effectiveFrom: 
   for (const m of months) {
     const r = byMonth.get(m);
     // a draft month gets the new salary itself when payroll is processed again - no arrear for it
-    if (r && r.status === "DRAFT") continue;
+    if (r && r.status === "DRAFT") { skipped.push(`${m}: payroll is a draft here (processing it again gives the new salary)`); continue; }
     const [yy, mm] = m.split("-").map(Number);
     const dim = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
-    if (join && join > new Date(Date.UTC(yy, mm - 1, dim))) continue;   // not joined yet
-    let ratio: number; let oldGross: number;
-    if (r) { const wd = n(r.workingDays) || 1; ratio = Math.max(0, (wd - n(r.lwpDays)) / wd); oldGross = n(r.grossEarnings); }
-    else { ratio = 1; oldGross = previousGross; }   // month paid before payroll ran here: paid at the previous salary
+    if (join && join > new Date(Date.UTC(yy, mm - 1, dim))) { skipped.push(`${m}: before the joining date`); continue; }   // not joined yet
+    let ratio: number; let oldGross: number; let oldBasic: number;
+    if (r) { const wd = n(r.workingDays) || 1; ratio = Math.max(0, (wd - n(r.lwpDays)) / wd); oldGross = n(r.grossEarnings); oldBasic = n(r.basic); }
+    else { ratio = 1; oldGross = previousGross; oldBasic = previousBasic; }   // month paid before payroll ran here: paid at the previous salary
     if (m === first && effectiveFrom.getUTCDate() > 1) ratio *= (dim - effectiveFrom.getUTCDate() + 1) / dim;
     if (join && join.getUTCFullYear() === yy && join.getUTCMonth() === mm - 1 && join.getUTCDate() > 1 && !(m === first && effectiveFrom > join)) ratio *= (dim - join.getUTCDate() + 1) / dim;
     const amount = Math.round((revisedGross - oldGross) * ratio);
-    if (amount) out.push({ month: m, amount });
+    if (amount) out.push({ month: m, amount, basic: Math.round((revisedBasic - oldBasic) * ratio) });
   }
   return out;
 }
@@ -388,30 +401,34 @@ payrollOverviewRouter.post(
     const r = await saveEmployeeCtcFromForm(tenantSlug, raw);
     if (r.errors.length) throw new HttpError(400, r.errors.join("; "));
     // arrears for months already paid with the old salary
-    const months = previous.grossMonthly ? await revisionArrears(tenantSlug, code, eff, body.payoutMonth, revised.grossMonthly, previous.grossMonthly) : [];
+    const skipped: string[] = [];
+    if (!previous.grossMonthly) skipped.push("no previous salary - this is the first salary, so there are no arrears");
+    const months = previous.grossMonthly ? await revisionArrears(tenantSlug, code, eff, body.payoutMonth, revised.grossMonthly, previous.grossMonthly, skipped, revised.basic, previous.basic) : [];
     const total = months.reduce((t, m) => t + m.amount, 0);
     if (!doc) doc = new SalaryRevisionModel({ tenantSlug, employeeCode: code });
     let arrear: any = doc.arrearId ? await ArrearModel.findById(doc.arrearId) : null;
     const oldApplied = arrear && arrear.status === "APPLIED" ? n(arrear.amount) : 0;
+    const oldAppliedBasic = arrear && arrear.status === "APPLIED" ? n(arrear.basicAmount) : 0;
     const oldMonth = arrear?.month ?? null;
     // the payout month's draft row is updated at once (the old payout month too, if it changed)
-    const adjust = async (m: string, delta: number) => {
-      if (!delta) return;
+    const adjust = async (m: string, delta: number, deltaBasic = 0) => {
+      if (!delta && !deltaBasic) return;
       const row = await PayrollRunModel.findOne({ tenantSlug, month: m, employeeCode: code });
       if (!row) return;
       if (row.status !== "DRAFT") throw new HttpError(400, `Payroll of ${m} is already approved / locked - the arrears there cannot change`);
-      row.arrears = n(row.arrears) + delta; row.netPay = payrollNetOf(row); await row.save();
+      row.arrears = n(row.arrears) + delta; (row as any).arrearsBasic = n((row as any).arrearsBasic) + deltaBasic;
+      await restatOf(tenantSlug, row); row.netPay = payrollNetOf(row); await row.save();
     };
     const payoutRow = await PayrollRunModel.findOne({ tenantSlug, month: body.payoutMonth, employeeCode: code }).lean() as any;
     if (payoutRow && payoutRow.status !== "DRAFT") throw new HttpError(400, `Payroll of ${body.payoutMonth} is already approved / locked - choose a later payout month`);
-    if (oldMonth && oldMonth !== body.payoutMonth) { await adjust(oldMonth, -oldApplied); }
+    if (oldMonth && oldMonth !== body.payoutMonth) { await adjust(oldMonth, -oldApplied, -oldAppliedBasic); }
     const sameMonthOld = oldMonth === body.payoutMonth ? oldApplied : 0;
     // Dec 2026 (HR): the arrears are NOT added by themselves - they stay pending until Payroll is processed "with arrears".
     // An amount already added to the payout month's draft row is taken back first.
-    if (payoutRow && sameMonthOld) await adjust(body.payoutMonth, -sameMonthOld);
+    if (payoutRow && sameMonthOld) await adjust(body.payoutMonth, -sameMonthOld, -oldAppliedBasic);
     if (total) {
       if (!arrear) arrear = new ArrearModel({ tenantSlug, employeeCode: code, type: "REVISION", status: "PENDING" });
-      Object.assign(arrear, { month: body.payoutMonth, amount: total, status: "PENDING", reason: `Salary revision arrears ${months[0].month} to ${months[months.length - 1].month} (${months.length} month(s))` });
+      Object.assign(arrear, { month: body.payoutMonth, amount: total, basicAmount: months.reduce((t, m) => t + n(m.basic), 0), status: "PENDING", reason: `Salary revision arrears ${months[0].month} to ${months[months.length - 1].month} (${months.length} month(s))` });
       await arrear.save();
     } else if (arrear) {
       await arrear.deleteOne(); arrear = null;
@@ -419,7 +436,7 @@ payrollOverviewRouter.post(
     Object.assign(doc, { effectiveFrom: eff, payoutMonth: body.payoutMonth, previous, revised, remarks: body.remarks ?? "", notes: body.notes ?? "", arrearId: arrear?._id ?? null, arrearAmount: total, arrearMonths: months, updatedBy: actor.name });
     await doc.save();
     await audit("SALARY_REVISION_SAVED", "SalaryRevision", String(doc._id), { tenantSlug, employeeCode: code, effectiveFrom: body.effectiveFrom, payoutMonth: body.payoutMonth, arrears: total, by: actor.name });
-    res.json({ data: { id: String(doc._id), arrearAmount: total, arrearMonths: months } });
+    res.json({ data: { id: String(doc._id), arrearAmount: total, arrearMonths: months, skipped } });
   })
 );
 payrollOverviewRouter.delete(
@@ -438,7 +455,7 @@ payrollOverviewRouter.delete(
         if (a.status === "APPLIED") {
           const row = await PayrollRunModel.findOne({ tenantSlug, month: a.month, employeeCode: code });
           if (row && row.status !== "DRAFT") throw new HttpError(400, `The arrears were paid in ${a.month} (approved / locked) - this revision cannot be deleted`);
-          if (row) { row.arrears = n(row.arrears) - n(a.amount); row.netPay = payrollNetOf(row); await row.save(); }
+          if (row) { row.arrears = n(row.arrears) - n(a.amount); (row as any).arrearsBasic = n((row as any).arrearsBasic) - n(a.basicAmount); await restatOf(tenantSlug, row); row.netPay = payrollNetOf(row); await row.save(); }
         }
         await a.deleteOne();
       }
@@ -499,19 +516,21 @@ payrollOverviewRouter.put(
     if (row && row.status !== "DRAFT") throw new HttpError(400, "This employee's payroll for the month is already approved / locked");
     const perDay = n(src.workingDays) ? n(src.grossEarnings) / n(src.workingDays) : 0;
     const amount = Math.round(perDay * body.days);
+    const basicAmount = n(src.workingDays) ? Math.round((n(src.basic) / n(src.workingDays)) * body.days) : 0;
     const old = await ArrearModel.findOne({ tenantSlug, employeeCode: body.employeeCode, month, type: "LOP_REVERSAL", sourceMonth: body.sourceMonth });
     const oldApplied = old && old.status === "APPLIED" ? n(old.amount) : 0;
+    const oldAppliedBasic = old && old.status === "APPLIED" ? n((old as any).basicAmount) : 0;
     const actor = await adminActor(req);
     let saved: any = null;
     if (body.days === 0) { if (old) await old.deleteOne(); }
     else {
       const reason = body.reason?.trim() || `LOP reversal - ${body.days} day(s) of ${body.sourceMonth}`;
       saved = old
-        ? Object.assign(old, { days: body.days, perDay: Math.round(perDay * 100) / 100, amount, reason })
-        : new ArrearModel({ tenantSlug, employeeCode: body.employeeCode, month, type: "LOP_REVERSAL", sourceMonth: body.sourceMonth, days: body.days, perDay: Math.round(perDay * 100) / 100, amount, reason, status: "PENDING" });
+        ? Object.assign(old, { days: body.days, perDay: Math.round(perDay * 100) / 100, amount, basicAmount, reason })
+        : new ArrearModel({ tenantSlug, employeeCode: body.employeeCode, month, type: "LOP_REVERSAL", sourceMonth: body.sourceMonth, days: body.days, perDay: Math.round(perDay * 100) / 100, amount, basicAmount, reason, status: "PENDING" });
     }
     // Dec 2026 (HR): stays pending until Payroll is processed "with arrears"; an amount already added to the draft row is taken back
-    if (row && oldApplied) { row.arrears = n(row.arrears) - oldApplied; row.netPay = payrollNetOf(row); await row.save(); }
+    if (row && oldApplied) { row.arrears = n(row.arrears) - oldApplied; (row as any).arrearsBasic = n((row as any).arrearsBasic) - oldAppliedBasic; await restatOf(tenantSlug, row); row.netPay = payrollNetOf(row); await row.save(); }
     if (saved) saved.status = "PENDING";
     if (saved) await saved.save();
     await audit("PAYROLL_LOP_REVERSAL_SET", "Arrear", saved ? String(saved._id) : undefined, { tenantSlug, month, employeeCode: body.employeeCode, sourceMonth: body.sourceMonth, days: body.days, amount, by: actor.name });

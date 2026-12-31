@@ -4801,10 +4801,18 @@ companyRouter.post(
           const lwp = lopFor(employee.employeeCode);
           if (lwp !== existing.lwpDays) { existing.lwpDays = lwp; existing.lwpDeduction = lwpDeductionOf(existing, lwp); changed = true; }
           const newArrears = arrearsBy.get(employee.employeeCode) || [];
-          if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
+          if (newArrears.length) {
+            existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s: number, a: any) => s + a.amount, 0);
+            (existing as any).arrearsBasic = Number((existing as any).arrearsBasic || 0) + newArrears.reduce((s: number, a: any) => s + (Number(a.basicAmount) || 0), 0);
+            changed = true;
+          }
           // "without arrears": take back the arrears already added to this draft row (they become pending again)
           const takeBack = appliedBy.get(employee.employeeCode) || [];
-          if (takeBack.length) { existing.arrears = (existing.arrears ?? 0) - takeBack.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
+          if (takeBack.length) {
+            existing.arrears = (existing.arrears ?? 0) - takeBack.reduce((s: number, a: any) => s + a.amount, 0);
+            (existing as any).arrearsBasic = Number((existing as any).arrearsBasic || 0) - takeBack.reduce((s: number, a: any) => s + (Number(a.basicAmount) || 0), 0);
+            changed = true;
+          }
           // Dec 2026 -- loan: the employee's active loan now (a new loan, a changed EMI, or a closed loan = no EMI).
           const activeLoan = loanBy.get(employee.employeeCode) || null;
           const wantLoanId = activeLoan ? String(activeLoan._id) : null;
@@ -4852,17 +4860,18 @@ companyRouter.post(
       const loanDeduction = loan ? emiFor(loan) : 0;
       const pendingArrears = arrearsBy.get(employee.employeeCode) || [];
       const arrears = pendingArrears.reduce((sum: number, a: any) => sum + a.amount, 0);
+      const arrearsBasic = pendingArrears.reduce((sum: number, a: any) => sum + (Number(a.basicAmount) || 0), 0);
       const pendingReimb = reimbBy.get(employee.employeeCode) || [];
       const reimbursement = pendingReimb.reduce((sum: number, a: any) => sum + a.amount, 0);
 
-      const earned = earnedOf({ basic, grossEarnings, workingDays, lwpDays, lwpDeduction });
+      const earned = earnedOf({ basic, grossEarnings, workingDays, lwpDays, lwpDeduction, arrearsBasic });
       const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, earned.basic, earned.gross, month, grossEarnings);
       const { otHours, otAmount } = await computeOvertimeForMonth(tenantSlug, employee.employeeCode, month, rule, basic, workingDays);
       const netPay = payrollNetOf({ grossEarnings, lwpDeduction, loanDeduction, arrears, pfEmployee, professionalTax, esiEmployee, otAmount, reimbursement });
 
       const row = await PayrollRunModel.create({
         tenantSlug, employeeCode: employee.employeeCode, month, basic, hra, allowance, grossEarnings, workingDays, lwpDays, lwpDeduction,
-        loanDeduction, loanId: loan ? loan._id : null, arrears, pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer,
+        loanDeduction, loanId: loan ? loan._id : null, arrears, arrearsBasic, pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer,
         otHours, otAmount, reimbursement, netPay, status: "DRAFT"
       });
       if (pendingArrears.length) await ArrearModel.updateMany({ _id: { $in: pendingArrears.map((a: any) => a._id) } }, { status: "APPLIED" });

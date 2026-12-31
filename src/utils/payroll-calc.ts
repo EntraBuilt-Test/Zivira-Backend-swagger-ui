@@ -16,10 +16,11 @@ export function payrollNetOf(r: any) {
 }
 // Dec 2026 -- PF / ESI / PT are worked out on what is actually earned for the month (after Loss of Pay):
 // earned Basic = Basic x paid days / standard days, earned Gross = Gross - LOP deduction.
-export function earnedOf(r: { basic: number; grossEarnings: number; workingDays: number; lwpDays: number; lwpDeduction: number }) {
+export function earnedOf(r: { basic: number; grossEarnings: number; workingDays: number; lwpDays: number; lwpDeduction: number; arrearsBasic?: number }) {
   const wd = n(r.workingDays);
   const ratio = wd > 0 ? Math.max(0, (wd - n(r.lwpDays)) / wd) : 1;
-  return { basic: n(r.basic) * ratio, gross: Math.max(0, n(r.grossEarnings) - n(r.lwpDeduction)) };
+  // HR (Dec 2026): PF basic = earned Basic + the Basic part of arrears paid this month (e.g. revision arrears 4 x 1,500)
+  return { basic: n(r.basic) * ratio + n(r.arrearsBasic), gross: Math.max(0, n(r.grossEarnings) - n(r.lwpDeduction)) };
 }
 export function lwpDeductionOf(r: any, days: number) {
   return n(r.workingDays) ? Math.round((n(r.grossEarnings) / n(r.workingDays)) * days) : 0;

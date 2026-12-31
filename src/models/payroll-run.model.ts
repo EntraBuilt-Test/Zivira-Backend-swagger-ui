@@ -25,6 +25,7 @@ const payrollRunSchema = new Schema(
     loanDeduction: { type: Number, default: 0 },
     loanId: { type: Schema.Types.ObjectId, ref: "Loan", default: null },
     arrears: { type: Number, default: 0 },
+    arrearsBasic: { type: Number, default: 0 }, // Dec 2026 -- Basic part of the arrears paid this month (PF is taken on it)
     estimatedTax: { type: Number, default: 0 },
     // Phase 2 "Advanced Statutory Calculations" (Zivira_HR_Client_Requirement_1A.docx
     // §32) — computed at generation time from whichever StatutoryRule was

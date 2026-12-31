@@ -16,7 +16,9 @@ const arrearSchema = new Schema(
     // Dec 2026 -- LOP Reversal: pay back Loss of Pay days of an earlier month in this month's salary
     // (amount = that month's gross / its working days x days).
     type: { type: String, enum: ["ARREAR", "LOP_REVERSAL", "REVISION"], default: "ARREAR" },
-    revisionId: { type: Schema.Types.ObjectId, default: null }, // REVISION: the salary revision these arrears belong to
+    revisionId: { type: Schema.Types.ObjectId, default: null },
+    // Dec 2026 (HR): the Basic part of the arrear - PF is also taken on it (12% of earned Basic + Basic arrears)
+    basicAmount: { type: Number, default: 0 }, // REVISION: the salary revision these arrears belong to
     sourceMonth: { type: String, default: null }, // "YYYY-MM" the LOP days came from
     days: { type: Number, default: null },
     perDay: { type: Number, default: null }
