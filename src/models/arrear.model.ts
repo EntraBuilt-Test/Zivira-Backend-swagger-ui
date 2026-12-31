@@ -12,7 +12,13 @@ const arrearSchema = new Schema(
     month: { type: String, required: true }, // "YYYY-MM" — the payroll month this arrear applies to
     amount: { type: Number, required: true },
     reason: { type: String, trim: true, default: null },
-    status: { type: String, enum: ["PENDING", "APPLIED"], default: "PENDING", index: true }
+    status: { type: String, enum: ["PENDING", "APPLIED"], default: "PENDING", index: true },
+    // Dec 2026 -- LOP Reversal: pay back Loss of Pay days of an earlier month in this month's salary
+    // (amount = that month's gross / its working days x days).
+    type: { type: String, enum: ["ARREAR", "LOP_REVERSAL"], default: "ARREAR" },
+    sourceMonth: { type: String, default: null }, // "YYYY-MM" the LOP days came from
+    days: { type: Number, default: null },
+    perDay: { type: Number, default: null }
   },
   { timestamps: true }
 );

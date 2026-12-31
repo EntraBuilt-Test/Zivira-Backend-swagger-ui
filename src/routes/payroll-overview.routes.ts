@@ -280,6 +280,73 @@ payrollOverviewRouter.patch(
   })
 );
 
+// ---- LOP Reversal (Dec 2026) ----
+// HR pays back Loss of Pay days of an earlier month in this month's salary, under ARREARS.
+// GET: the employee's earlier months with LOP (last 6 payroll months), what is already reversed, and this month's reversals.
+// PUT {employeeCode, sourceMonth, days, reason}: set / change / remove (days 0) the reversal; this month's DRAFT row updates at once.
+payrollOverviewRouter.get(
+  "/lop-reversal",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month);
+    const code = String(req.query.employeeCode ?? "").trim();
+    if (!code) throw new HttpError(400, "employeeCode is required");
+    const months = Array.from({ length: 6 }, (_, i) => shift(month, -(i + 1)));
+    const [runs, revs] = await Promise.all([
+      PayrollRunModel.find({ tenantSlug, employeeCode: code, month: { $in: months }, lwpDays: { $gt: 0 } }).lean(),
+      ArrearModel.find({ tenantSlug, employeeCode: code, type: "LOP_REVERSAL" }).lean()
+    ]);
+    const sources = (runs as any[]).sort((a, b) => b.month.localeCompare(a.month)).map((r) => {
+      const perDay = n(r.workingDays) ? n(r.grossEarnings) / n(r.workingDays) : 0;
+      const done = (revs as any[]).filter((v) => v.sourceMonth === r.month && v.month !== month).reduce((t, v) => t + n(v.days), 0);
+      const here = (revs as any[]).find((v) => v.sourceMonth === r.month && v.month === month);
+      return { month: r.month, lopDays: n(r.lwpDays), perDay: Math.round(perDay * 100) / 100, reversedEarlier: done, thisMonthDays: here ? n(here.days) : 0, available: Math.max(0, n(r.lwpDays) - done) };
+    });
+    const current = (revs as any[]).filter((v) => v.month === month).map((v) => ({ id: String(v._id), sourceMonth: v.sourceMonth, days: n(v.days), perDay: n(v.perDay), amount: n(v.amount), reason: v.reason ?? "", status: v.status }));
+    res.json({ data: { month, sources, current } });
+  })
+);
+payrollOverviewRouter.put(
+  "/lop-reversal",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const month = needMonth(req.query.month ?? req.body?.month);
+    const body = z.object({ employeeCode: z.string().min(1), sourceMonth: z.string().regex(MONTH), days: z.number().min(0).max(31), reason: z.string().optional() }).parse(req.body);
+    if (body.sourceMonth >= month) throw new HttpError(400, "LOP can be reversed only from an earlier month");
+    const pm = await payrollMonthOf(tenantSlug, month);
+    if (pm.payrollLocked || pm.inputsLocked) throw new HttpError(400, "Payroll for this month is locked");
+    const src = (await PayrollRunModel.findOne({ tenantSlug, employeeCode: body.employeeCode, month: body.sourceMonth }).lean()) as any;
+    if (!src) throw new HttpError(400, `No payroll for ${body.employeeCode} in ${body.sourceMonth}`);
+    const earlier = (await ArrearModel.find({ tenantSlug, employeeCode: body.employeeCode, type: "LOP_REVERSAL", sourceMonth: body.sourceMonth, month: { $ne: month } }).lean()) as any[];
+    const maxDays = Math.max(0, n(src.lwpDays) - earlier.reduce((t, v) => t + n(v.days), 0));
+    if (body.days > maxDays) throw new HttpError(400, `Only ${maxDays} LOP day(s) of ${body.sourceMonth} can still be reversed`);
+    const row = await PayrollRunModel.findOne({ tenantSlug, month, employeeCode: body.employeeCode });
+    if (row && row.status !== "DRAFT") throw new HttpError(400, "This employee's payroll for the month is already approved / locked");
+    const perDay = n(src.workingDays) ? n(src.grossEarnings) / n(src.workingDays) : 0;
+    const amount = Math.round(perDay * body.days);
+    const old = await ArrearModel.findOne({ tenantSlug, employeeCode: body.employeeCode, month, type: "LOP_REVERSAL", sourceMonth: body.sourceMonth });
+    const oldApplied = old && old.status === "APPLIED" ? n(old.amount) : 0;
+    const actor = await adminActor(req);
+    let saved: any = null;
+    if (body.days === 0) { if (old) await old.deleteOne(); }
+    else {
+      const reason = body.reason?.trim() || `LOP reversal - ${body.days} day(s) of ${body.sourceMonth}`;
+      saved = old
+        ? Object.assign(old, { days: body.days, perDay: Math.round(perDay * 100) / 100, amount, reason })
+        : new ArrearModel({ tenantSlug, employeeCode: body.employeeCode, month, type: "LOP_REVERSAL", sourceMonth: body.sourceMonth, days: body.days, perDay: Math.round(perDay * 100) / 100, amount, reason, status: "PENDING" });
+    }
+    // this month's draft row: add the difference now (otherwise Process Payroll picks the PENDING reversal up)
+    if (row) {
+      const delta = (saved ? amount : 0) - oldApplied;
+      if (delta) { row.arrears = n(row.arrears) + delta; row.netPay = payrollNetOf(row); await row.save(); }
+      if (saved) saved.status = "APPLIED";
+    }
+    if (saved) await saved.save();
+    await audit("PAYROLL_LOP_REVERSAL_SET", "Arrear", saved ? String(saved._id) : undefined, { tenantSlug, month, employeeCode: body.employeeCode, sourceMonth: body.sourceMonth, days: body.days, amount, by: actor.name });
+    res.json({ data: { ok: true, amount, days: body.days } });
+  })
+);
+
 // ---- Arrears (list with names / delete pending) ----
 payrollOverviewRouter.get(
   "/arrears",
