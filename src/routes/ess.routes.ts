@@ -66,21 +66,45 @@ essRouter.use(requireAuth, requireEmployee);
 // needsOnboarding: onboarding was started by HR (new joiner) and is not submitted yet
 // (also true again when HR rejects a document after submission).
 const DONE_STATUSES = new Set(["SUBMITTED", "COMPLETED"]);
+
+// Dec 2026 -- Resignation Letter (from the previous company): not needed to submit onboarding, but due
+// within 15 days of joining (joining date, else the day onboarding started). After that the employee's
+// app / dashboard is locked until it is uploaded. Only for people who filled a previous company.
+export const RESIGNATION_DOC = "Resignation Letter";
+export const RESIGNATION_DAYS = 15;
+function ensureResignationDoc(row: any) {
+  if (row && Array.isArray(row.documents) && !row.documents.some((d: any) => d.name === RESIGNATION_DOC)) { row.documents.push({ name: RESIGNATION_DOC }); return true; }
+  return false;
+}
+function resignationOf(row: any, joinDate: unknown) {
+  if (!row) return { required: false, pending: false, deadline: null as string | null, daysLeft: null as number | null, overdue: false };
+  const worked = (row.experience ?? []).some((e: any) => String(e?.previousCompany ?? e?.company ?? "").trim());
+  const doc = (row.documents ?? []).find((d: any) => d.name === RESIGNATION_DOC);
+  const pending = worked && (!doc || doc.status === "PENDING" || doc.status === "REJECTED");
+  const startRaw = joinDate ? new Date(joinDate as any) : row.createdAt ? new Date(row.createdAt) : null;
+  const start = startRaw && !Number.isNaN(startRaw.getTime()) ? startRaw : null;
+  const due = start ? new Date(start.getTime() + RESIGNATION_DAYS * 86400000) : null;
+  const daysLeft = due ? Math.ceil((due.getTime() - Date.now()) / 86400000) : null;
+  return { required: worked, pending, deadline: due ? due.toISOString() : null, daysLeft, overdue: pending && due !== null && Date.now() > due.getTime() };
+}
 essRouter.get(
   "/gate",
   asyncHandler(async (req, res) => {
     const { tenantSlug, employeeCode, sub } = req.auth!;
-    const [user, row] = await Promise.all([
+    const [user, row, emp] = await Promise.all([
       UserModel.findById(sub).select("mustChangePassword").lean() as any,
-      OnboardingModel.findOne({ tenantSlug, employeeCode }).select("status onboardingId documents.name documents.status documents.rejectReason").lean() as any
+      OnboardingModel.findOne({ tenantSlug, employeeCode }).select("status onboardingId createdAt experience documents.name documents.status documents.rejectReason").lean() as any,
+      EmployeeModel.findOne({ tenantSlug, employeeCode }).select("joinDate").lean() as any
     ]);
+    const resignation = resignationOf(row, emp?.joinDate);
     const rejected = (row?.documents ?? []).filter((d: any) => d.status === "REJECTED").map((d: any) => ({ name: d.name, reason: d.rejectReason || "" }));
     res.json({
       data: {
         mustChangePassword: Boolean(user?.mustChangePassword),
         onboardingStatus: row?.status ?? null,
         onboardingId: row?.onboardingId ?? null,
-        needsOnboarding: Boolean(row) && !DONE_STATUSES.has(String(row.status)),
+        needsOnboarding: (Boolean(row) && !DONE_STATUSES.has(String(row.status))) || resignation.overdue,
+        resignation,
         rejected
       }
     });
@@ -98,7 +122,8 @@ essRouter.get(
     res.json({
       data: {
         ...serializeDocument(employee),
-        onboardingStatus: onboarding?.status ?? "NOT_STARTED"
+        onboardingStatus: onboarding?.status ?? "NOT_STARTED",
+        resignation: resignationOf(onboarding, (employee as any).joinDate)
       }
     });
   })
@@ -111,6 +136,7 @@ essRouter.get(
     const { tenantSlug, employeeCode } = req.auth!;
     const row = await OnboardingModel.findOne({ tenantSlug, employeeCode });
     if (!row) throw new HttpError(404, "Onboarding has not been initiated by HR yet");
+    if (ensureResignationDoc(row)) await row.save();
     res.json({ data: serializeDocument(row) });
   })
 );
@@ -187,6 +213,7 @@ essRouter.post(
 
     const row = await OnboardingModel.findOne({ tenantSlug, employeeCode });
     if (!row) throw new HttpError(404, "Onboarding has not been initiated by HR yet");
+    ensureResignationDoc(row);
     const doc = row.documents.find((d: any) => d.name === req.params.docName);
     if (!doc) throw new HttpError(404, "Document not found");
     doc.fileName = body.fileName;
@@ -252,7 +279,8 @@ essRouter.post(
     // sail through since it's technically no longer "PENDING".
     const missingDocs = row.documents
       // Experience Letter is optional (freshers); a REJECTED one must still be replaced.
-      .filter((d: any) => (d.status === "PENDING" && d.name !== "Experience Letter") || d.status === "REJECTED")
+      // Resignation Letter can come later (within 15 days of joining).
+      .filter((d: any) => (d.status === "PENDING" && d.name !== "Experience Letter" && d.name !== RESIGNATION_DOC) || d.status === "REJECTED")
       .map((d: any) => d.name);
     if (missingDocs.length > 0) {
       throw new HttpError(400, `Please upload the following documents before submitting: ${missingDocs.join(", ")}`);

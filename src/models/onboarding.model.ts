@@ -57,7 +57,9 @@ const onboardingSchema = new Schema(
         // OCRs it client-side and, if it can read a license number, calls
         // PATCH /ess/profile/driving-license to auto-fill the same field
         // the HR and FieldRepo portals already show.
-        { name: "Driving License" }
+        { name: "Driving License" },
+        // Dec 2026 -- resignation letter from the previous company: can come up to 15 days after joining
+        { name: "Resignation Letter" }
       ]
     },
     submittedAt: { type: Date, default: null },
