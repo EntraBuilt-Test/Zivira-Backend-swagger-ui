@@ -24,6 +24,8 @@ import { HolidayModel } from "../models/holiday.model.js";
 import { LeaveApplicationModel } from "../models/leave-application.model.js";
 import { audit } from "../utils/audit.js";
 import { EmployeeCtcModel } from "../models/employee-ctc.model.js";
+import { SalaryRevisionModel } from "../models/salary-revision.model.js";
+import { saveEmployeeCtcFromForm } from "../utils/upload-tools.js";
 
 export const payrollOverviewRouter = Router();
 
@@ -277,6 +279,164 @@ payrollOverviewRouter.patch(
     await loan.save();
     await audit("LOAN_UPDATED", "Loan", String(loan._id), { tenantSlug, ...body });
     res.json({ data: serializeDocument(loan) });
+  })
+);
+
+// ---- Salary Revision (greytHR style, Dec 2026) ----
+// GET /salary-revisions/:code   -> revisions (newest first) + the salary now in force
+// POST /salary-revisions/:code  {id?, effectiveFrom YYYY-MM-DD, payoutMonth YYYY-MM, revised {basic..}, remarks, notes}
+// DELETE /salary-revisions/:code/:id (latest only)
+// Arrears: for every month from the effective month up to the month before the payout month whose payroll is already
+// approved / locked (paid with the old salary): (new gross - old gross) x paid days / days (the first month pro-rated
+// from the effective date). Paid as one arrear in the payout month; draft months simply get the new salary when re-processed.
+const REV_KEYS = ["basic", "hra", "edu", "medical", "uniform", "bonus", "lta", "supplementary", "grossMonthly", "grossAnnual", "pf", "bonusAnnual", "gratuityAnnual", "ltaAnnual", "totalCtc"] as const;
+const REV_COLS: Record<string, string> = { basic: "Basic", hra: "HRA", edu: "Edu", medical: "Medical", uniform: "Uniform", bonus: "Bonus", lta: "LTA", supplementary: "Supplementary Allowance", grossMonthly: "Gross Monthly", grossAnnual: "Gross Annual", pf: "PF", bonusAnnual: "Bonus Calculation", gratuityAnnual: "Gratuity Calculation", ltaAnnual: "LTA Annual", totalCtc: "Total CTC" };
+const partsOf = (c: any) => Object.fromEntries(REV_KEYS.map((k) => [k, n(c?.[k])])) as Record<string, number>;
+const ddmmyyyy = (d: Date | null | undefined) => (d ? `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${d.getUTCFullYear()}` : "");
+const monthOfDate = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+async function revisionArrears(tenantSlug: string, code: string, effectiveFrom: Date, payoutMonth: string, revisedGross: number) {
+  const out: { month: string; amount: number }[] = [];
+  const first = monthOfDate(effectiveFrom);
+  if (first >= payoutMonth) return out;
+  const months: string[] = []; for (let m = first; m < payoutMonth && months.length < 24; m = shift(m, 1)) months.push(m);
+  const runs = (await PayrollRunModel.find({ tenantSlug, employeeCode: code, month: { $in: months }, status: { $ne: "DRAFT" } }).lean()) as any[];
+  for (const r of runs.sort((a, b) => a.month.localeCompare(b.month))) {
+    const wd = n(r.workingDays) || 1;
+    let ratio = Math.max(0, (wd - n(r.lwpDays)) / wd);
+    if (r.month === first && effectiveFrom.getUTCDate() > 1) {
+      const dim = new Date(Date.UTC(effectiveFrom.getUTCFullYear(), effectiveFrom.getUTCMonth() + 1, 0)).getUTCDate();
+      ratio *= (dim - effectiveFrom.getUTCDate() + 1) / dim;
+    }
+    const amount = Math.round((revisedGross - n(r.grossEarnings)) * ratio);
+    if (amount) out.push({ month: r.month, amount });
+  }
+  return out;
+}
+payrollOverviewRouter.get(
+  "/salary-revisions/:code",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.code).trim();
+    const [revs, ctcs, emp] = await Promise.all([
+      SalaryRevisionModel.find({ tenantSlug, employeeCode: code }).sort({ effectiveFrom: -1, createdAt: -1 }).lean(),
+      EmployeeCtcModel.find({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] } }).lean(),
+      EmployeeModel.findOne({ tenantSlug, employeeCode: code }, { name: 1, designation: 1, territory: 1, joinDate: 1 }).lean()
+    ]);
+    const arrearIds = (revs as any[]).map((r) => r.arrearId).filter(Boolean);
+    const arrs = arrearIds.length ? ((await ArrearModel.find({ _id: { $in: arrearIds } }).lean()) as any[]) : [];
+    const cur = (ctcs as any[]).find((c) => c.version === "CURRENT"), rev = (ctcs as any[]).find((c) => c.version === "REVISION");
+    const list = (revs as any[]).map((r, i) => {
+      const a = arrs.find((x) => String(x._id) === String(r.arrearId));
+      return { id: String(r._id), createdAt: r.createdAt, updatedAt: r.updatedAt, updatedBy: r.updatedBy, effectiveFrom: r.effectiveFrom, payoutMonth: r.payoutMonth, previous: r.previous, revised: r.revised, remarks: r.remarks, notes: r.notes, arrearAmount: n(r.arrearAmount), arrearMonths: r.arrearMonths ?? [], arrearStatus: a?.status ?? null, latest: i === 0 };
+    });
+    // a revision loaded by Excel (no history row yet) is shown too, so it can be edited here
+    if (!list.length && rev) list.push({ id: "upload", createdAt: rev.updatedAt, updatedAt: rev.updatedAt, updatedBy: "Excel upload", effectiveFrom: rev.effectiveFrom, payoutMonth: rev.effectiveFrom ? monthOfDate(new Date(rev.effectiveFrom)) : "", previous: partsOf(cur), revised: partsOf(rev), remarks: "", notes: "", arrearAmount: 0, arrearMonths: [], arrearStatus: null, latest: true });
+    const inForce = rev && rev.effectiveFrom && new Date(rev.effectiveFrom) <= new Date() ? rev : cur;
+    res.json({ data: { employee: emp ? { name: (emp as any).name, designation: (emp as any).designation, territory: (emp as any).territory, joinDate: (emp as any).joinDate } : null, current: inForce ? { ...partsOf(inForce), effectiveFrom: inForce.effectiveFrom ?? null } : null, revisions: list } });
+  })
+);
+payrollOverviewRouter.post(
+  "/salary-revisions/:code",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.code).trim();
+    const body = z.object({
+      id: z.string().optional(), effectiveFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), payoutMonth: z.string().regex(MONTH),
+      revised: z.record(z.number()), remarks: z.string().optional(), notes: z.string().optional()
+    }).parse(req.body);
+    const eff = new Date(`${body.effectiveFrom}T00:00:00Z`);
+    if (body.payoutMonth < monthOfDate(eff)) throw new HttpError(400, "Payout month cannot be before the effective month");
+    const revised = partsOf(body.revised);
+    if (!revised.grossMonthly) throw new HttpError(400, "Enter the revised salary");
+    const actor = await adminActor(req);
+    const ctcs = (await EmployeeCtcModel.find({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] } }).lean()) as any[];
+    const cur = ctcs.find((c) => c.version === "CURRENT"), rev = ctcs.find((c) => c.version === "REVISION");
+    let doc: any = body.id && body.id !== "upload" ? await SalaryRevisionModel.findOne({ _id: body.id, tenantSlug, employeeCode: code }) : null;
+    if (body.id && body.id !== "upload" && !doc) throw new HttpError(404, "Revision not found");
+    if (doc) {
+      const latest = (await SalaryRevisionModel.findOne({ tenantSlug, employeeCode: code }).sort({ effectiveFrom: -1, createdAt: -1 }).lean()) as any;
+      if (String(latest?._id) !== String(doc._id)) throw new HttpError(400, "Only the latest revision can be changed");
+    }
+    // previous salary = the one in force just before this revision
+    let previous: Record<string, number>; let previousFrom: Date | null;
+    if (doc) { previous = partsOf(doc.previous); previousFrom = cur?.effectiveFrom ? new Date(cur.effectiveFrom) : null; }
+    else if (body.id === "upload") { previous = partsOf(cur); previousFrom = cur?.effectiveFrom ? new Date(cur.effectiveFrom) : null; }
+    else if (rev && rev.effectiveFrom && new Date(rev.effectiveFrom) < eff) { previous = partsOf(rev); previousFrom = new Date(rev.effectiveFrom); }
+    else { previous = partsOf(cur); previousFrom = cur?.effectiveFrom ? new Date(cur.effectiveFrom) : null; }
+    // save: CURRENT = previous, REVISION = revised (same checks + payroll structures as the CTC upload)
+    const raw: Record<string, unknown> = { "Employee Code": code };
+    if (previous.grossMonthly) {
+      for (const k of REV_KEYS) { raw[REV_COLS[k]] = previous[k]; raw[`New ${REV_COLS[k]}`] = revised[k]; }
+      raw["Salary From"] = ddmmyyyy(previousFrom); raw["Revision From"] = ddmmyyyy(eff);
+    } else {   // first salary: it is the current one
+      for (const k of REV_KEYS) raw[REV_COLS[k]] = revised[k];
+      raw["Salary From"] = ddmmyyyy(eff);
+    }
+    const r = await saveEmployeeCtcFromForm(tenantSlug, raw);
+    if (r.errors.length) throw new HttpError(400, r.errors.join("; "));
+    // arrears for months already paid with the old salary
+    const months = previous.grossMonthly ? await revisionArrears(tenantSlug, code, eff, body.payoutMonth, revised.grossMonthly) : [];
+    const total = months.reduce((t, m) => t + m.amount, 0);
+    if (!doc) doc = new SalaryRevisionModel({ tenantSlug, employeeCode: code });
+    let arrear: any = doc.arrearId ? await ArrearModel.findById(doc.arrearId) : null;
+    const oldApplied = arrear && arrear.status === "APPLIED" ? n(arrear.amount) : 0;
+    const oldMonth = arrear?.month ?? null;
+    // the payout month's draft row is updated at once (the old payout month too, if it changed)
+    const adjust = async (m: string, delta: number) => {
+      if (!delta) return;
+      const row = await PayrollRunModel.findOne({ tenantSlug, month: m, employeeCode: code });
+      if (!row) return;
+      if (row.status !== "DRAFT") throw new HttpError(400, `Payroll of ${m} is already approved / locked - the arrears there cannot change`);
+      row.arrears = n(row.arrears) + delta; row.netPay = payrollNetOf(row); await row.save();
+    };
+    if (oldMonth && oldMonth !== body.payoutMonth) { await adjust(oldMonth, -oldApplied); }
+    const payoutRow = await PayrollRunModel.findOne({ tenantSlug, month: body.payoutMonth, employeeCode: code }).lean() as any;
+    const sameMonthOld = oldMonth === body.payoutMonth ? oldApplied : 0;
+    if (total) {
+      if (!arrear) arrear = new ArrearModel({ tenantSlug, employeeCode: code, type: "REVISION", status: "PENDING" });
+      Object.assign(arrear, { month: body.payoutMonth, amount: total, reason: `Salary revision arrears ${months[0].month} to ${months[months.length - 1].month} (${months.length} month(s))` });
+      if (payoutRow) { await adjust(body.payoutMonth, total - sameMonthOld); arrear.status = "APPLIED"; } else arrear.status = "PENDING";
+      await arrear.save();
+    } else if (arrear) {
+      if (payoutRow) await adjust(body.payoutMonth, -sameMonthOld);
+      await arrear.deleteOne(); arrear = null;
+    }
+    Object.assign(doc, { effectiveFrom: eff, payoutMonth: body.payoutMonth, previous, revised, remarks: body.remarks ?? "", notes: body.notes ?? "", arrearId: arrear?._id ?? null, arrearAmount: total, arrearMonths: months, updatedBy: actor.name });
+    await doc.save();
+    await audit("SALARY_REVISION_SAVED", "SalaryRevision", String(doc._id), { tenantSlug, employeeCode: code, effectiveFrom: body.effectiveFrom, payoutMonth: body.payoutMonth, arrears: total, by: actor.name });
+    res.json({ data: { id: String(doc._id), arrearAmount: total, arrearMonths: months } });
+  })
+);
+payrollOverviewRouter.delete(
+  "/salary-revisions/:code/:id",
+  asyncHandler(async (req, res) => {
+    const tenantSlug = req.auth!.tenantSlug!;
+    const code = String(req.params.code).trim();
+    const actor = await adminActor(req);
+    const doc: any = await SalaryRevisionModel.findOne({ _id: req.params.id, tenantSlug, employeeCode: code });
+    if (!doc) throw new HttpError(404, "Revision not found");
+    const latest = (await SalaryRevisionModel.findOne({ tenantSlug, employeeCode: code }).sort({ effectiveFrom: -1, createdAt: -1 }).lean()) as any;
+    if (String(latest?._id) !== String(doc._id)) throw new HttpError(400, "Only the latest revision can be deleted");
+    if (doc.arrearId) {
+      const a: any = await ArrearModel.findById(doc.arrearId);
+      if (a) {
+        if (a.status === "APPLIED") {
+          const row = await PayrollRunModel.findOne({ tenantSlug, month: a.month, employeeCode: code });
+          if (row && row.status !== "DRAFT") throw new HttpError(400, `The arrears were paid in ${a.month} (approved / locked) - this revision cannot be deleted`);
+          if (row) { row.arrears = n(row.arrears) - n(a.amount); row.netPay = payrollNetOf(row); await row.save(); }
+        }
+        await a.deleteOne();
+      }
+    }
+    // back to the previous salary: the revision in EmployeeCtc goes; the previous one stays as CURRENT
+    const old = (await EmployeeCtcModel.findOne({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] }, version: "REVISION" }).lean()) as any;
+    if (old) {
+      await EmployeeCtcModel.deleteOne({ _id: old._id });
+      if (old.effectiveFrom) await SalaryStructureModel.deleteMany({ tenantSlug, employeeCode: old.employeeCode, effectiveFrom: old.effectiveFrom });
+    }
+    await doc.deleteOne();
+    await audit("SALARY_REVISION_DELETED", "SalaryRevision", String(doc._id), { tenantSlug, employeeCode: code, by: actor.name });
+    res.json({ data: { ok: true } });
   })
 );
 

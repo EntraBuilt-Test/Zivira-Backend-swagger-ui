@@ -15,7 +15,8 @@ const arrearSchema = new Schema(
     status: { type: String, enum: ["PENDING", "APPLIED"], default: "PENDING", index: true },
     // Dec 2026 -- LOP Reversal: pay back Loss of Pay days of an earlier month in this month's salary
     // (amount = that month's gross / its working days x days).
-    type: { type: String, enum: ["ARREAR", "LOP_REVERSAL"], default: "ARREAR" },
+    type: { type: String, enum: ["ARREAR", "LOP_REVERSAL", "REVISION"], default: "ARREAR" },
+    revisionId: { type: Schema.Types.ObjectId, default: null }, // REVISION: the salary revision these arrears belong to
     sourceMonth: { type: String, default: null }, // "YYYY-MM" the LOP days came from
     days: { type: Number, default: null },
     perDay: { type: Number, default: null }
