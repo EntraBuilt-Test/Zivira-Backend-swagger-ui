@@ -359,6 +359,8 @@ payrollOverviewRouter.post(
     if (body.payoutMonth < monthOfDate(eff)) throw new HttpError(400, "Payout month cannot be before the effective month");
     const revised = partsOf(body.revised);
     if (!revised.grossMonthly) throw new HttpError(400, "Enter the revised salary");
+    { const pr = (await PayrollRunModel.findOne({ tenantSlug, month: body.payoutMonth, employeeCode: code }).lean()) as any;
+      if (pr && pr.status !== "DRAFT") throw new HttpError(400, `Payroll of ${body.payoutMonth} is already approved / locked - choose a later payout month`); }
     const actor = await adminActor(req);
     const ctcs = (await EmployeeCtcModel.find({ tenantSlug, employeeCode: { $in: [code, code.toUpperCase()] } }).lean()) as any[];
     const cur = ctcs.find((c) => c.version === "CURRENT"), rev = ctcs.find((c) => c.version === "REVISION");
@@ -400,16 +402,18 @@ payrollOverviewRouter.post(
       if (row.status !== "DRAFT") throw new HttpError(400, `Payroll of ${m} is already approved / locked - the arrears there cannot change`);
       row.arrears = n(row.arrears) + delta; row.netPay = payrollNetOf(row); await row.save();
     };
-    if (oldMonth && oldMonth !== body.payoutMonth) { await adjust(oldMonth, -oldApplied); }
     const payoutRow = await PayrollRunModel.findOne({ tenantSlug, month: body.payoutMonth, employeeCode: code }).lean() as any;
+    if (payoutRow && payoutRow.status !== "DRAFT") throw new HttpError(400, `Payroll of ${body.payoutMonth} is already approved / locked - choose a later payout month`);
+    if (oldMonth && oldMonth !== body.payoutMonth) { await adjust(oldMonth, -oldApplied); }
     const sameMonthOld = oldMonth === body.payoutMonth ? oldApplied : 0;
+    // Dec 2026 (HR): the arrears are NOT added by themselves - they stay pending until Payroll is processed "with arrears".
+    // An amount already added to the payout month's draft row is taken back first.
+    if (payoutRow && sameMonthOld) await adjust(body.payoutMonth, -sameMonthOld);
     if (total) {
       if (!arrear) arrear = new ArrearModel({ tenantSlug, employeeCode: code, type: "REVISION", status: "PENDING" });
-      Object.assign(arrear, { month: body.payoutMonth, amount: total, reason: `Salary revision arrears ${months[0].month} to ${months[months.length - 1].month} (${months.length} month(s))` });
-      if (payoutRow) { await adjust(body.payoutMonth, total - sameMonthOld); arrear.status = "APPLIED"; } else arrear.status = "PENDING";
+      Object.assign(arrear, { month: body.payoutMonth, amount: total, status: "PENDING", reason: `Salary revision arrears ${months[0].month} to ${months[months.length - 1].month} (${months.length} month(s))` });
       await arrear.save();
     } else if (arrear) {
-      if (payoutRow) await adjust(body.payoutMonth, -sameMonthOld);
       await arrear.deleteOne(); arrear = null;
     }
     Object.assign(doc, { effectiveFrom: eff, payoutMonth: body.payoutMonth, previous, revised, remarks: body.remarks ?? "", notes: body.notes ?? "", arrearId: arrear?._id ?? null, arrearAmount: total, arrearMonths: months, updatedBy: actor.name });
@@ -506,12 +510,9 @@ payrollOverviewRouter.put(
         ? Object.assign(old, { days: body.days, perDay: Math.round(perDay * 100) / 100, amount, reason })
         : new ArrearModel({ tenantSlug, employeeCode: body.employeeCode, month, type: "LOP_REVERSAL", sourceMonth: body.sourceMonth, days: body.days, perDay: Math.round(perDay * 100) / 100, amount, reason, status: "PENDING" });
     }
-    // this month's draft row: add the difference now (otherwise Process Payroll picks the PENDING reversal up)
-    if (row) {
-      const delta = (saved ? amount : 0) - oldApplied;
-      if (delta) { row.arrears = n(row.arrears) + delta; row.netPay = payrollNetOf(row); await row.save(); }
-      if (saved) saved.status = "APPLIED";
-    }
+    // Dec 2026 (HR): stays pending until Payroll is processed "with arrears"; an amount already added to the draft row is taken back
+    if (row && oldApplied) { row.arrears = n(row.arrears) - oldApplied; row.netPay = payrollNetOf(row); await row.save(); }
+    if (saved) saved.status = "PENDING";
     if (saved) await saved.save();
     await audit("PAYROLL_LOP_REVERSAL_SET", "Arrear", saved ? String(saved._id) : undefined, { tenantSlug, month, employeeCode: body.employeeCode, sourceMonth: body.sourceMonth, days: body.days, amount, by: actor.name });
     res.json({ data: { ok: true, amount, days: body.days } });

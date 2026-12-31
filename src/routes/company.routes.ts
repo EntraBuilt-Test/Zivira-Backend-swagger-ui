@@ -4711,7 +4711,9 @@ companyRouter.post(
   "/payroll/runs",
   asyncHandler(async (req, res) => {
     const tenantSlug = req.auth!.tenantSlug!;
-    const { month, employeeCode: onlyCode } = z.object({ month: z.string().regex(/^\d{4}-\d{2}$/), employeeCode: z.string().optional() }).parse(req.body);
+    // Dec 2026 -- includeArrears (default true): "Process with arrears" adds the month's pending arrears (revision arrears,
+    // LOP reversal, manual); "without arrears" leaves them pending and takes back arrears already added to draft rows.
+    const { month, employeeCode: onlyCode, includeArrears } = z.object({ month: z.string().regex(/^\d{4}-\d{2}$/), employeeCode: z.string().optional(), includeArrears: z.boolean().optional().default(true) }).parse(req.body);
 
     // Dec 2026 -- Payroll Overview switches: locked inputs / locked payroll stop processing;
     // "Stop Salary Processing" employees are left out of the month.
@@ -4773,7 +4775,8 @@ companyRouter.post(
     const structureBy = new Map<string, any>(); for (const s of structures as any[]) if (!structureBy.has(s.employeeCode)) structureBy.set(s.employeeCode, s);
     const loanBy = new Map<string, any>(); for (const l of loans as any[]) if (!loanBy.has(l.employeeCode)) loanBy.set(l.employeeCode, l);
     const groupBy = <T extends { employeeCode: string }>(list: T[]) => { const m = new Map<string, T[]>(); for (const x of list) m.set(x.employeeCode, [...(m.get(x.employeeCode) || []), x]); return m; };
-    const arrearsBy = groupBy(arrearRows as any[]);
+    const arrearsBy = groupBy(includeArrears ? (arrearRows as any[]) : []);
+    const appliedBy = groupBy(includeArrears ? [] : ((await ArrearModel.find({ tenantSlug, employeeCode: { $in: codes }, month, status: "APPLIED" })) as any[]));
     const reimbBy = groupBy(reimbRows as any[]);
     const wdCache = new Map<string, Promise<number>>();
     const wdFor = (state: unknown) => { const k = String(state ?? ""); if (!wdCache.has(k)) wdCache.set(k, workingDaysFor(tenantSlug, month, k || null, pm.cutoff)); return wdCache.get(k)!; };
@@ -4799,6 +4802,9 @@ companyRouter.post(
           if (lwp !== existing.lwpDays) { existing.lwpDays = lwp; existing.lwpDeduction = lwpDeductionOf(existing, lwp); changed = true; }
           const newArrears = arrearsBy.get(employee.employeeCode) || [];
           if (newArrears.length) { existing.arrears = (existing.arrears ?? 0) + newArrears.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
+          // "without arrears": take back the arrears already added to this draft row (they become pending again)
+          const takeBack = appliedBy.get(employee.employeeCode) || [];
+          if (takeBack.length) { existing.arrears = (existing.arrears ?? 0) - takeBack.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
           // Dec 2026 -- loan: the employee's active loan now (a new loan, a changed EMI, or a closed loan = no EMI).
           const activeLoan = loanBy.get(employee.employeeCode) || null;
           const wantLoanId = activeLoan ? String(activeLoan._id) : null;
@@ -4819,6 +4825,7 @@ companyRouter.post(
             existing.netPay = payrollNetOf(existing);
             await existing.save();
             if (newArrears.length) await ArrearModel.updateMany({ _id: { $in: newArrears.map((a: any) => a._id) } }, { status: "APPLIED" });
+            if (takeBack.length) await ArrearModel.updateMany({ _id: { $in: takeBack.map((a: any) => a._id) } }, { status: "PENDING" });
             if (newReimb.length) await ReimbursementModel.updateMany({ _id: { $in: newReimb.map((a: any) => a._id) } }, { status: "APPLIED" });
             refreshed.push(employee.employeeCode);
             return;
