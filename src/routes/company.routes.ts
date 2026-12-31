@@ -4522,7 +4522,7 @@ companyRouter.put(
 // PT from the slab, with the slab's February amount in February (200 a month, 300 in February).
 // fullGross (optional) = the full monthly gross before Loss of Pay: ESI eligibility is checked on it
 // (gross above the ESI ceiling, e.g. 21,000 = no ESI even if LOP brings the earned gross below it).
-function computeStatutoryDeductions(rule: any, basic: number, grossEarnings: number, month?: string, fullGross?: number) {
+function computeStatutoryDeductions(rule: any, basic: number, grossEarnings: number, month?: string, fullGross?: number, esiGross?: number) {
   const pfWage = Number(rule.pfWageCeiling) > 0 ? Math.min(basic, rule.pfWageCeiling) : basic;
   const pfEmployee = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployeeRate) / 100) : 0;
   const pfEmployer = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployerRate) / 100) : 0;
@@ -4539,8 +4539,8 @@ function computeStatutoryDeductions(rule: any, basic: number, grossEarnings: num
   let esiEmployee = 0;
   let esiEmployer = 0;
   if (rule.esiEnabled && (fullGross ?? grossEarnings) <= rule.esiWageCeiling) {
-    esiEmployee = Math.round((grossEarnings * rule.esiEmployeeRate) / 100);
-    esiEmployer = Math.round((grossEarnings * rule.esiEmployerRate) / 100);
+    esiEmployee = Math.round(((esiGross ?? grossEarnings) * rule.esiEmployeeRate) / 100);
+    esiEmployer = Math.round(((esiGross ?? grossEarnings) * rule.esiEmployerRate) / 100);
   }
 
   return { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer };
@@ -4825,7 +4825,7 @@ companyRouter.post(
           const newReimb = reimbBy.get(employee.employeeCode) || [];
           if (newReimb.length) { (existing as any).reimbursement = ((existing as any).reimbursement ?? 0) + newReimb.reduce((s: number, a: any) => s + a.amount, 0); changed = true; }
           const earned = earnedOf(existing as any);
-          const st = computeStatutoryDeductions(ruleNow, earned.basic, earned.gross, month, existing.grossEarnings);
+          const st = computeStatutoryDeductions(ruleNow, earned.basic, earned.gross, month, existing.grossEarnings, earned.esiGross);
           for (const k of ["pfEmployee", "pfEmployer", "professionalTax", "esiEmployee", "esiEmployer"] as const) {
             if ((existing as any)[k] !== st[k]) { (existing as any)[k] = st[k]; changed = true; }
           }
@@ -4864,8 +4864,8 @@ companyRouter.post(
       const pendingReimb = reimbBy.get(employee.employeeCode) || [];
       const reimbursement = pendingReimb.reduce((sum: number, a: any) => sum + a.amount, 0);
 
-      const earned = earnedOf({ basic, grossEarnings, workingDays, lwpDays, lwpDeduction, arrearsBasic });
-      const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, earned.basic, earned.gross, month, grossEarnings);
+      const earned = earnedOf({ basic, grossEarnings, workingDays, lwpDays, lwpDeduction, arrearsBasic, arrears });
+      const { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer } = computeStatutoryDeductions(rule, earned.basic, earned.gross, month, grossEarnings, earned.esiGross);
       const { otHours, otAmount } = await computeOvertimeForMonth(tenantSlug, employee.employeeCode, month, rule, basic, workingDays);
       const netPay = payrollNetOf({ grossEarnings, lwpDeduction, loanDeduction, arrears, pfEmployee, professionalTax, esiEmployee, otAmount, reimbursement });
 

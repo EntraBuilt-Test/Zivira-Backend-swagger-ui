@@ -16,11 +16,13 @@ export function payrollNetOf(r: any) {
 }
 // Dec 2026 -- PF / ESI / PT are worked out on what is actually earned for the month (after Loss of Pay):
 // earned Basic = Basic x paid days / standard days, earned Gross = Gross - LOP deduction.
-export function earnedOf(r: { basic: number; grossEarnings: number; workingDays: number; lwpDays: number; lwpDeduction: number; arrearsBasic?: number }) {
+export function earnedOf(r: { basic: number; grossEarnings: number; workingDays: number; lwpDays: number; lwpDeduction: number; arrearsBasic?: number; arrears?: number }) {
   const wd = n(r.workingDays);
   const ratio = wd > 0 ? Math.max(0, (wd - n(r.lwpDays)) / wd) : 1;
   // HR (Dec 2026): PF basic = earned Basic + the Basic part of arrears paid this month (e.g. revision arrears 4 x 1,500)
-  return { basic: n(r.basic) * ratio + n(r.arrearsBasic), gross: Math.max(0, n(r.grossEarnings) - n(r.lwpDeduction)) };
+  // HR (Dec 2026): ESI is also taken on the arrears paid this month (esiGross); who is covered still goes by the monthly gross
+  const gross = Math.max(0, n(r.grossEarnings) - n(r.lwpDeduction));
+  return { basic: n(r.basic) * ratio + n(r.arrearsBasic), gross, esiGross: Math.max(0, gross + n(r.arrears)) };
 }
 export function lwpDeductionOf(r: any, days: number) {
   return n(r.workingDays) ? Math.round((n(r.grossEarnings) / n(r.workingDays)) * days) : 0;
@@ -55,7 +57,7 @@ export async function activeRuleOf(tenantSlug: string) {
   return (await StatutoryRuleModel.findOne({ tenantSlug, status: "ACTIVE" }).sort({ createdAt: -1 }).lean()) as any;
 }
 // fullGross = monthly gross before Loss of Pay; ESI eligibility is checked on it.
-export function statutoryOf(rule: any, basic: number, grossEarnings: number, month?: string, fullGross?: number) {
+export function statutoryOf(rule: any, basic: number, grossEarnings: number, month?: string, fullGross?: number, esiGross?: number) {
   if (!rule) return null;
   const pfWage = Number(rule.pfWageCeiling) > 0 ? Math.min(basic, rule.pfWageCeiling) : basic;
   const pfEmployee = rule.pfEnabled ? Math.round((pfWage * rule.pfEmployeeRate) / 100) : 0;
@@ -68,8 +70,8 @@ export function statutoryOf(rule: any, basic: number, grossEarnings: number, mon
   }
   let esiEmployee = 0, esiEmployer = 0;
   if (rule.esiEnabled && (fullGross ?? grossEarnings) <= rule.esiWageCeiling) {
-    esiEmployee = Math.round((grossEarnings * rule.esiEmployeeRate) / 100);
-    esiEmployer = Math.round((grossEarnings * rule.esiEmployerRate) / 100);
+    esiEmployee = Math.round(((esiGross ?? grossEarnings) * rule.esiEmployeeRate) / 100);
+    esiEmployer = Math.round(((esiGross ?? grossEarnings) * rule.esiEmployerRate) / 100);
   }
   return { pfEmployee, pfEmployer, professionalTax, esiEmployee, esiEmployer };
 }
