@@ -896,13 +896,12 @@ export const MASTERS: MasterConfig[] = [
       // views) also shows these columns — declared here so the backend
       // persists them instead of silently discarding whatever the Add form
       // sends, which is why they always showed blank.
-      { key: "contactNumber", label: "Contact Number" },
+      { key: "contactNumber", label: "Contact Number 1" },
+      { key: "contactNumber2", label: "Contact Number 2" },
       { key: "emailAddress", label: "Email Address" },
       // Jan 2027 (HR): Address and DL No saved on the stockist itself, so the Stockist Master import keeps them
       { key: "address", label: "Address" },
       { key: "drugLicense", label: "DL No" },
-      { key: "contactPerson1", label: "Contact Person 1" },
-      { key: "contactPerson2", label: "Contact Person 2" },
       { key: "territory", label: "Territory", sourceMaster: "patchNameMaster", sourceField: "patchName" },
       { key: "hq", label: "HQ", sourceMaster: "territoryHqMaster", sourceField: "headquartersName" },
       { key: "state", label: "State", options: INDIAN_STATES },
