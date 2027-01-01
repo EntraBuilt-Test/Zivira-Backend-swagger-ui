@@ -898,6 +898,11 @@ export const MASTERS: MasterConfig[] = [
       // sends, which is why they always showed blank.
       { key: "contactNumber", label: "Contact Number" },
       { key: "emailAddress", label: "Email Address" },
+      // Jan 2027 (HR): Address and DL No saved on the stockist itself, so the Stockist Master import keeps them
+      { key: "address", label: "Address" },
+      { key: "drugLicense", label: "DL No" },
+      { key: "contactPerson1", label: "Contact Person 1" },
+      { key: "contactPerson2", label: "Contact Person 2" },
       { key: "territory", label: "Territory", sourceMaster: "patchNameMaster", sourceField: "patchName" },
       { key: "hq", label: "HQ", sourceMaster: "territoryHqMaster", sourceField: "headquartersName" },
       { key: "state", label: "State", options: INDIAN_STATES },
